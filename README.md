@@ -15,7 +15,9 @@ embedding endpoint — hosted (OpenAI, etc.) or local (Ollama, LM Studio, llama.
   ClinicalTrials.gov. (Unpaywall is used to resolve open‑access PDFs.) Duplicates of the
   same paper across sources are detected by DOI/title and processed only once.
 - **Screen, fetch, and evaluate** each candidate with your LLM, then embed it for
-  semantic + keyword (hybrid) search. Open‑access PDFs are downloaded through a
+  semantic + keyword + knowledge‑graph (hybrid) search. Graph retrieval runs entirely
+  against the local database — searching and browsing keep working when the LLM and
+  embedding endpoints are unreachable. Open‑access PDFs are downloaded through a
   fall‑through chain (arXiv, Unpaywall, publisher patterns, DOI content negotiation,
   `citation_pdf_url`), kept on disk, and their extracted full text — not just the
   abstract — feeds evaluation, embeddings, and the knowledge graph.
@@ -48,7 +50,7 @@ key in the setup wizard.
 
 Pre-built desktop artifacts are attached to tagged releases:
 
-Latest release: **v0.1.8**.
+Latest release: **v0.1.9**.
 
 | Platform | File |
 |---|---|
@@ -58,25 +60,30 @@ Latest release: **v0.1.8**.
 On macOS, open the DMG and copy `ResearchWiki.app` to `/Applications`.
 On Windows, unzip `ResearchWiki-windows.zip` and run `ResearchWiki.exe` from the extracted folder.
 
-### What's new in v0.1.8
+### What's new in v0.1.9
 
-- **Cleaner Gather workflow.** The Gather tab now starts all sources with the saved
-  Input Set lookback by default, moves one-off source retries under *More sources*, and
-  separates active runs, interrupted runs, run history, and KG/wiki operations for easier
-  monitoring.
-- **Interrupted run recovery.** Gathers interrupted by an app restart or crash are
-  detected, shown in the UI, and can be resumed or marked failed without digging through
-  the database.
-- **KG/wiki backfill progress.** Full knowledge-graph and wiki backfills now report
-  clearer phase, batch, and remaining-work progress, and can continue from articles or
-  entities that still need downstream processing.
-- **Guided AI provider setup.** Settings and first-run setup now include provider/model
-  dropdowns for LLM and embedding endpoints, with presets for OpenAI, Anthropic, Gemini,
-  OpenRouter, Ollama, LM Studio, and llama-server.
-- **Native Anthropic and embedding-size support.** Anthropic LLM requests now use the
-  native Messages API, embedding size sits beside the embedding endpoint setting,
-  auto-updates for known OpenAI/Gemini/OpenRouter embedding models, and saved AI endpoint
-  changes apply to new requests immediately.
+- **Offline‑first graph search.** Graph search is now true multi‑hop knowledge‑graph
+  retrieval — query terms are linked to entities (reusing cached LLM resolution
+  decisions), the relationship graph is traversed up to two hops, and matching chunks
+  are ranked by graph evidence fused with keyword search. No LLM or embedding call is
+  made at query time, and hybrid search degrades gracefully to keyword + graph instead
+  of failing when the embedding endpoint is unreachable. Knowledge Graph tab searches
+  show the multi‑hop neighborhood, and search responses report which entities and
+  relationships grounded the results.
+- **Closed relationship vocabulary.** Extraction is constrained to 23 canonical verbs
+  (schema‑enforced on local endpoints), synonyms are canonicalized on write
+  ("examines" → "studies"), and an automatic migration merges previously fragmented
+  synonymous edges so relationship weights stop splitting.
+- **Relationship stance.** Each relationship now carries a stance — *supports*,
+  *contradicts*, or *neutral* (*mixed* when sources disagree). New extractions get it
+  from the model; a resumable **Classify stances** job (Gather tab and web UI) labels
+  existing edges from stored evidence. Gap analysis reports stance‑aware statistics and
+  a new *contradiction* finding for entity pairs where the literature disagrees.
+- **Exact alias matching.** Entity aliases moved into an indexed lookup table; alias
+  matching in search and entity lookup is now exact instead of substring‑based.
+- **Bundled prompt updates reach existing installs.** Prompt template improvements now
+  sync into your prompts folder on startup; prompts you have edited are never
+  overwritten, and the pre‑update content is archived in the prompt version history.
 
 ## Build from source
 

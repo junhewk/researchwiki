@@ -693,6 +693,7 @@ fn seed_relationships(
             "supports",
             4.0,
             "Chatbots deliver structured education, reminders, and goal-setting prompts.",
+            "supports",
         ),
         (
             "Conversational agent",
@@ -700,6 +701,7 @@ fn seed_relationships(
             "targets_population",
             4.0,
             "Most mapped interventions target adults with type 2 diabetes.",
+            "neutral",
         ),
         (
             "Self-management education",
@@ -707,6 +709,7 @@ fn seed_relationships(
             "measures_outcome",
             3.0,
             "HbA1c is a common endpoint for diabetes self-management education.",
+            "neutral",
         ),
         (
             "Self-management education",
@@ -714,6 +717,7 @@ fn seed_relationships(
             "measures_outcome",
             3.0,
             "Adherence is reported as medication, monitoring, or behavior adherence.",
+            "neutral",
         ),
         (
             "Self-management education",
@@ -721,6 +725,7 @@ fn seed_relationships(
             "measures_outcome",
             2.0,
             "HRQoL captures patient-centered benefit beyond glycemic control.",
+            "neutral",
         ),
         (
             "LLM patient education",
@@ -728,6 +733,7 @@ fn seed_relationships(
             "requires_guardrail",
             3.0,
             "LLM counseling must address unsafe or inaccurate advice.",
+            "neutral",
         ),
         (
             "LLM patient education",
@@ -735,6 +741,7 @@ fn seed_relationships(
             "requires_guardrail",
             3.0,
             "The next research question should predefine escalation triggers.",
+            "neutral",
         ),
         (
             "Evidence gap",
@@ -742,6 +749,7 @@ fn seed_relationships(
             "distinguishes",
             3.0,
             "Existing chatbot evidence should be separated from newer LLM counseling.",
+            "neutral",
         ),
         (
             "Evidence gap",
@@ -749,6 +757,7 @@ fn seed_relationships(
             "requires_prespecification",
             2.0,
             "Digital literacy, baseline HbA1c, and other subgroup effects remain underexplored.",
+            "neutral",
         ),
         (
             "Safety escalation",
@@ -756,21 +765,41 @@ fn seed_relationships(
             "protects_population",
             2.0,
             "Escalation is clinically relevant for hypoglycemia, medication changes, and urgent symptoms.",
+            "supports",
+        ),
+        // Opposing-stance pair so gap analysis can demo "contradiction"
+        // findings out of the box.
+        (
+            "LLM patient education",
+            "Self-management education",
+            "improves",
+            2.0,
+            "Some trials report LLM counseling strengthens structured self-management education.",
+            "supports",
+        ),
+        (
+            "LLM patient education",
+            "Self-management education",
+            "threatens",
+            2.0,
+            "Other reviews argue unsupervised LLM counseling undermines structured education.",
+            "contradicts",
         ),
     ];
 
-    for (source, target, rel_type, weight, evidence) in relationships {
+    for (source, target, rel_type, weight, evidence, stance) in relationships {
         conn.execute(
             "INSERT INTO kg_relationships
                 (source_entity_id, target_entity_id, relationship_type, description, weight,
-                 source_articles_json, evidence_summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 source_articles_json, evidence_summary, stance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(source_entity_id, target_entity_id, relationship_type)
              DO UPDATE SET
                 description = excluded.description,
                 weight = excluded.weight,
                 source_articles_json = excluded.source_articles_json,
                 evidence_summary = excluded.evidence_summary,
+                stance = excluded.stance,
                 updated_at = datetime('now')",
             params![
                 entity_ids[source],
@@ -780,6 +809,7 @@ fn seed_relationships(
                 weight,
                 json!(demo_uids()).to_string(),
                 evidence,
+                stance,
             ],
         )?;
     }

@@ -16,6 +16,7 @@ enum Msg {
     Loaded {
         embedding_dimensions: Option<u32>,
         ui_language: UiLanguage,
+        graph_retrieval_enabled: bool,
         login_startup: Result<LoginStartupStatus, String>,
     },
     LoadError(String),
@@ -34,6 +35,7 @@ pub struct Panel {
     loading: bool,
 
     ui_language: UiLanguage,
+    graph_retrieval_enabled: bool,
 
     login_startup_supported: bool,
     login_startup_enabled: bool,
@@ -144,9 +146,11 @@ impl Panel {
                 Msg::Loaded {
                     embedding_dimensions,
                     ui_language,
+                    graph_retrieval_enabled,
                     login_startup,
                 } => {
                     self.ui_language = ui_language;
+                    self.graph_retrieval_enabled = graph_retrieval_enabled;
                     match login_startup {
                         Ok(status) => {
                             self.login_startup_supported = status.supported;
@@ -206,6 +210,7 @@ impl Panel {
         let cfg = &ctx.state.config;
         self.ui_language = ctx.language;
         self.llm_provider = cfg.llm.effective_provider();
+        self.graph_retrieval_enabled = true;
         self.llm_base_url = cfg.llm.base_url.clone();
         self.llm_model = cfg.llm.model.clone();
         self.llm_api_key = cfg.llm.api_key.clone();
@@ -230,10 +235,16 @@ impl Panel {
             match svc.get_settings().await {
                 Ok(resp) => {
                     let dim = svc.get_embedding_dimensions().await.ok().flatten();
+                    let graph_retrieval_enabled = svc
+                        .get_graph_retrieval()
+                        .await
+                        .map(|(enabled, _)| enabled)
+                        .unwrap_or(true);
                     let login_startup = blocking_login_startup_status().await;
                     let _ = tx.send(Msg::Loaded {
                         embedding_dimensions: dim,
                         ui_language: resp.ui_language,
+                        graph_retrieval_enabled,
                         login_startup,
                     });
                 }
@@ -261,6 +272,19 @@ impl Panel {
                 self.save_language(ctx, next);
             }
         });
+        ui.add_space(4.0);
+        let mut graph_enabled = self.graph_retrieval_enabled;
+        let response = ui.add_enabled(
+            !self.loading && self.saving.is_none(),
+            egui::Checkbox::new(
+                &mut graph_enabled,
+                ctx.t("Use knowledge graph in hybrid search"),
+            ),
+        );
+        if response.changed() && graph_enabled != self.graph_retrieval_enabled {
+            self.graph_retrieval_enabled = graph_enabled;
+            self.save_graph_retrieval(ctx, graph_enabled);
+        }
     }
 
     fn section_login_startup(&mut self, ui: &mut egui::Ui, ctx: &PanelCtx<'_>) {
@@ -758,6 +782,22 @@ impl Panel {
                     let _ = ui_tx.send(UiEvent::LanguageChanged(language));
                     tx.send(Msg::Saved("Language"))
                 }
+                Err(err) => tx.send(Msg::SaveError(err.to_string())),
+            };
+        });
+    }
+
+    fn save_graph_retrieval(&mut self, ctx: &PanelCtx<'_>, enabled: bool) {
+        let Some(channel) = self.channel.as_ref() else {
+            return;
+        };
+        self.saving = Some("Graph retrieval");
+        let tx = channel.tx.clone();
+        let svc = ctx.state.settings_service.clone();
+        ctx.handle.spawn(async move {
+            let result = svc.set_graph_retrieval_enabled(enabled).await;
+            let _ = match result {
+                Ok(()) => tx.send(Msg::Saved("Graph retrieval")),
                 Err(err) => tx.send(Msg::SaveError(err.to_string())),
             };
         });

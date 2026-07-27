@@ -10,8 +10,8 @@ use crate::{
     models::{
         job::{JobEventResponse, JobRunDetailResponse, JobRunResponse},
         knowledge_graph::{
-            KGBackfillOverview, KGBackfillStatusResponse, KGFullBackfillStatus, KGStatsResponse,
-            KGSynthesisCompileStatus,
+            KGBackfillOverview, KGBackfillStatusResponse, KGFullBackfillStatus,
+            KGStanceBackfillStatus, KGStatsResponse, KGSynthesisCompileStatus,
         },
         settings::{SchedulerSettings, SchedulerStatusResponse, SettingsUpdate},
         workspace::Workspace,
@@ -57,6 +57,8 @@ struct KgSnapshot {
     backfill: KGBackfillStatusResponse,
     synthesis: KGSynthesisCompileStatus,
     full: KGFullBackfillStatus,
+    stance: KGStanceBackfillStatus,
+    stance_remaining: i64,
 }
 
 struct SchedulerTestState {
@@ -93,6 +95,8 @@ pub struct Panel {
     kg_backfill_status: Option<KGBackfillStatusResponse>,
     kg_synthesis_status: Option<KGSynthesisCompileStatus>,
     kg_full_status: Option<KGFullBackfillStatus>,
+    kg_stance_status: Option<KGStanceBackfillStatus>,
+    kg_stance_remaining: i64,
     scheduler_settings: Option<SchedulerSettings>,
     scheduler_status: Option<SchedulerStatusResponse>,
     scheduler_test: Option<SchedulerTestState>,
@@ -286,6 +290,8 @@ impl Panel {
                     self.kg_backfill_status = Some(snapshot.backfill);
                     self.kg_synthesis_status = Some(snapshot.synthesis);
                     self.kg_full_status = Some(snapshot.full);
+                    self.kg_stance_status = Some(snapshot.stance);
+                    self.kg_stance_remaining = snapshot.stance_remaining;
                     self.ops_loading = false;
                 }
                 Msg::OperationNotice(message) => {
@@ -468,6 +474,32 @@ impl Panel {
                 .clicked()
             {
                 self.start_synthesis(ctx);
+            }
+
+            let stance_busy = self
+                .kg_stance_status
+                .as_ref()
+                .is_some_and(|status| status.running);
+            if ui
+                .add_enabled(
+                    !self.action_in_flight && !stance_busy,
+                    egui::Button::new(ctx.t("Classify stances")),
+                )
+                .on_hover_text(ctx.t(
+                    "Labels existing relationships as supports/contradicts/neutral from their stored descriptions and evidence. Resumable; only unclassified edges are processed.",
+                ))
+                .clicked()
+            {
+                self.start_stance_backfill(ctx);
+            }
+            if ui
+                .add_enabled(
+                    !self.action_in_flight && stance_busy,
+                    egui::Button::new(ctx.t("Stop stances")),
+                )
+                .clicked()
+            {
+                self.stop_stance_backfill(ctx);
             }
 
             if self.ops_loading {
@@ -756,6 +788,32 @@ impl Panel {
                         );
                         if let Some(index) = status.current_entity_index {
                             ui.label(format!("entity {index} / {}", status.total));
+                        }
+                    });
+                } else {
+                    ui.label("unavailable");
+                }
+                ui.end_row();
+
+                ui.strong("Stances");
+                if let Some(status) = &self.kg_stance_status {
+                    ui.vertical(|ui| {
+                        ui.label(format!(
+                            "{} | processed {}/{} | classified {} | failed {} | {} unclassified",
+                            running_label(status.running),
+                            status.processed,
+                            status.total,
+                            status.classified,
+                            status.failed,
+                            self.kg_stance_remaining
+                        ));
+                        if status.running || status.total > 0 {
+                            progress_bar(
+                                ui,
+                                status.processed,
+                                status.total,
+                                format!("batch {} / {}", status.processed, status.total),
+                            );
                         }
                     });
                 } else {
@@ -1436,6 +1494,58 @@ impl Panel {
         });
     }
 
+    fn start_stance_backfill(&mut self, ctx: &PanelCtx<'_>) {
+        let Some(channel) = self.channel.as_ref() else {
+            return;
+        };
+        self.action_in_flight = true;
+        let tx = channel.tx.clone();
+        let ui_tx = ctx.ui_tx.clone();
+        let kg = ctx.state.knowledge_graph_service.clone();
+        let kg_ws = ctx.active_workspace_id;
+        let batch_size = self.kg_batch_size.max(1) as u32;
+        ctx.handle.spawn(async move {
+            let result = kg.start_stance_backfill(batch_size).await;
+            match result {
+                Ok(response) => {
+                    let _ = ui_tx.send(crate::runtime::UiEvent::Status(response.message.clone()));
+                    let _ = tx.send(Msg::OperationNotice(response.message));
+                    if let Ok(snapshot) = load_kg_snapshot(&kg, kg_ws).await {
+                        let _ = tx.send(Msg::OperationsLoaded(snapshot));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Msg::Error(format!("Stance classification failed: {err}")));
+                }
+            }
+        });
+    }
+
+    fn stop_stance_backfill(&mut self, ctx: &PanelCtx<'_>) {
+        let Some(channel) = self.channel.as_ref() else {
+            return;
+        };
+        self.action_in_flight = true;
+        let tx = channel.tx.clone();
+        let kg = ctx.state.knowledge_graph_service.clone();
+        let kg_ws = ctx.active_workspace_id;
+        ctx.handle.spawn(async move {
+            match kg.request_stance_backfill_stop() {
+                Ok(_) => {
+                    let _ = tx.send(Msg::OperationNotice(
+                        "Stance classification stop requested.".to_string(),
+                    ));
+                    if let Ok(snapshot) = load_kg_snapshot(&kg, kg_ws).await {
+                        let _ = tx.send(Msg::OperationsLoaded(snapshot));
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Msg::Error(format!("Stance stop failed: {err}")));
+                }
+            }
+        });
+    }
+
     fn start_synthesis(&mut self, ctx: &PanelCtx<'_>) {
         let Some(channel) = self.channel.as_ref() else {
             return;
@@ -1798,6 +1908,8 @@ async fn load_kg_snapshot(
     let backfill = kg.get_backfill_status()?;
     let synthesis = kg.get_synthesis_compile_status()?;
     let full = kg.get_full_backfill_status()?;
+    let stance = kg.get_stance_backfill_status()?;
+    let stance_remaining = kg.count_stance_candidates().await?;
 
     Ok(KgSnapshot {
         stats,
@@ -1805,6 +1917,8 @@ async fn load_kg_snapshot(
         backfill,
         synthesis,
         full,
+        stance,
+        stance_remaining,
     })
 }
 

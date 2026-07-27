@@ -30,8 +30,12 @@ use researchwiki::{
     models::library::{SearchMode, SearchRequest},
     register_sqlite_vec,
     services::{
-        embedding::EmbeddingService, library::LibraryService, llm::LlmService,
-        prompts::PromptService, settings::load_overrides_sync, traces::TraceService,
+        embedding::EmbeddingService,
+        library::LibraryService,
+        llm::LlmService,
+        prompts::PromptService,
+        settings::{SettingsService, load_overrides_sync},
+        traces::TraceService,
     },
 };
 use rusqlite::{Connection, params};
@@ -211,10 +215,12 @@ async fn main() -> Result<()> {
         trace_service.clone(),
         config.llm.clone(),
     ));
+    let settings_service = Arc::new(SettingsService::new(config.storage.settings_file.clone()));
     let library_service = LibraryService::new(
         config.storage.database_path.clone(),
         embedding_service.clone(),
         llm_service.clone(),
+        settings_service,
     );
 
     match library_service.get_stats().await {
@@ -260,6 +266,25 @@ async fn main() -> Result<()> {
         &mut s,
     )
     .await;
+    // Graph retrieval is fully local — it must work with no embedding endpoint.
+    run_search(
+        &library_service,
+        &query,
+        SearchMode::Graph,
+        "graph (KG traversal)",
+        &mut s,
+    )
+    .await;
+    // Hybrid degrades to keyword+graph when embeddings are unavailable, so it
+    // runs in both cases.
+    run_search(
+        &library_service,
+        &query,
+        SearchMode::Hybrid,
+        "hybrid (RRF)",
+        &mut s,
+    )
+    .await;
     if embed_ready {
         run_search(
             &library_service,
@@ -269,17 +294,8 @@ async fn main() -> Result<()> {
             &mut s,
         )
         .await;
-        run_search(
-            &library_service,
-            &query,
-            SearchMode::Hybrid,
-            "hybrid (RRF)",
-            &mut s,
-        )
-        .await;
     } else {
         s.skip("semantic (sqlite-vec)", "embedding endpoint not configured");
-        s.skip("hybrid (RRF)", "embedding endpoint not configured");
     }
 
     if let Some(uid) = seeded_uid {

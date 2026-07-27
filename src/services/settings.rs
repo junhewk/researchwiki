@@ -87,6 +87,20 @@ impl SettingsService {
         Ok((stored.library_enabled, stored.kg_enabled))
     }
 
+    /// Returns (enabled-in-hybrid, max_hops) for graph retrieval.
+    pub async fn get_graph_retrieval(&self) -> Result<(bool, u8), AppError> {
+        let stored = self.load().await?;
+        let max_hops = stored.graph_retrieval_max_hops.unwrap_or(2).min(2);
+        Ok((stored.graph_retrieval_enabled, max_hops))
+    }
+
+    pub async fn set_graph_retrieval_enabled(&self, enabled: bool) -> Result<(), AppError> {
+        let _guard = self.lock.write().await;
+        let mut stored = self.load().await?;
+        stored.graph_retrieval_enabled = enabled;
+        self.save(&stored).await
+    }
+
     pub async fn get_llm_config(&self) -> Result<Option<LlmConfig>, AppError> {
         let stored = self.load().await?;
         Ok(stored.llm)

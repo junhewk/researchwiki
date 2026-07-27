@@ -73,7 +73,7 @@ impl UiLanguage {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StoredSettings {
     #[serde(default)]
     pub api_keys: std::collections::BTreeMap<String, String>,
@@ -83,6 +83,13 @@ pub struct StoredSettings {
     pub library_enabled: bool,
     #[serde(default = "default_true")]
     pub kg_enabled: bool,
+    /// Whether graph-based retrieval participates in hybrid search. Explicit
+    /// `graph` mode searches ignore this and always run.
+    #[serde(default = "default_true")]
+    pub graph_retrieval_enabled: bool,
+    /// Traversal depth for graph retrieval. `None` uses the default (2).
+    #[serde(default)]
+    pub graph_retrieval_max_hops: Option<u8>,
     #[serde(default)]
     pub llm: Option<crate::config::LlmConfig>,
     #[serde(default)]
@@ -107,6 +114,28 @@ pub struct StoredSettings {
 
 fn default_true() -> bool {
     true
+}
+
+// Manual impl so a missing settings.json behaves like an empty one: the
+// derived Default would zero the `default_true` feature flags.
+impl Default for StoredSettings {
+    fn default() -> Self {
+        Self {
+            api_keys: std::collections::BTreeMap::new(),
+            scheduler: SchedulerSettings::default(),
+            library_enabled: true,
+            kg_enabled: true,
+            graph_retrieval_enabled: true,
+            graph_retrieval_max_hops: None,
+            llm: None,
+            embedding: None,
+            embedding_dimensions: None,
+            ui_language: UiLanguage::default(),
+            contact_email: None,
+            semantic_scholar_api_key: None,
+            setup_complete: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

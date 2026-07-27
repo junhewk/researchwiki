@@ -23,14 +23,17 @@ use crate::{
         KGFullBackfillStartResponse, KGFullBackfillStatus, KGGapAnalysisResponse,
         KGGapAnalysisResult, KGGraphDataQuery, KGGraphDataResponse, KGGraphEdge, KGGraphNode,
         KGInsertResponse, KGInsertResult, KGQueryRequest, KGQueryResponse, KGSearchEntity,
-        KGSearchRelationship, KGSearchSource, KGStatsResponse, KGSynthesisCompileStartResponse,
+        KGSearchRelationship, KGSearchSource, KGStanceBackfillStartResponse,
+        KGStanceBackfillStatus, KGStatsResponse, KGSynthesisCompileStartResponse,
         KGSynthesisCompileStatus, KGSynthesisListQuery, KGSynthesisListResponse,
-        KGSynthesisRelatedEntity, RelationshipEvidenceOutput, SynthesisGenerationOutput,
+        KGSynthesisRelatedEntity, RelationshipEvidenceOutput, StanceClassificationOutput,
+        SynthesisGenerationOutput,
     },
     models::workspace::WorkspaceResearchContext,
     services::{
         embedding::EmbeddingService,
         fts::build_fts_query,
+        graph_rag,
         llm::{LlmOutputMode, LlmService},
         workspace::WorkspaceService,
     },
@@ -173,18 +176,7 @@ pub struct KnowledgeGraphService {
     backfill_state: Arc<Mutex<KGBackfillStatusResponse>>,
     synthesis_compile_state: Arc<Mutex<KGSynthesisCompileStatus>>,
     full_backfill_state: Arc<Mutex<KGFullBackfillStatus>>,
-}
-
-#[derive(Debug)]
-struct MatchedEntity {
-    id: i64,
-    name: String,
-    entity_type: String,
-    description: Option<String>,
-    mention_count: i64,
-    aliases: Vec<String>,
-    similarity: Option<f64>,
-    synthesis_summary: Option<String>,
+    stance_backfill_state: Arc<Mutex<KGStanceBackfillStatus>>,
 }
 
 #[derive(Clone, Debug)]
@@ -432,6 +424,7 @@ impl KnowledgeGraphService {
             backfill_state: Arc::new(Mutex::new(KGBackfillStatusResponse::default())),
             synthesis_compile_state: Arc::new(Mutex::new(KGSynthesisCompileStatus::default())),
             full_backfill_state: Arc::new(Mutex::new(KGFullBackfillStatus::default())),
+            stance_backfill_state: Arc::new(Mutex::new(KGStanceBackfillStatus::default())),
         }
     }
 
@@ -448,24 +441,32 @@ impl KnowledgeGraphService {
         run_blocking(move || {
             let conn = crate::db::open_connection(&*database_path)?;
             let query = request.query.trim().to_string();
-            let matched = query_entities(&conn, &query, 12)?;
-            let entity_ids = matched.iter().map(|entity| entity.id).collect::<Vec<_>>();
 
-            let entities = matched
+            // LLM-free linking + bounded multi-hop traversal (graph_rag), so
+            // the response surfaces related entities, not just name matches.
+            let opts = graph_rag::GraphRetrievalOptions::default();
+            let seeds = graph_rag::link_query_entities(&conn, &query, &opts)?;
+            let (graph_entities, relation_cards) =
+                graph_rag::traverse_entities(&conn, &seeds, &opts)?;
+
+            let entities = hydrate_entities(&conn, &graph_entities)?;
+            let relationships = relation_cards
                 .into_iter()
-                .map(|entity| KGSearchEntity {
-                    name: entity.name,
-                    entity_type: entity.entity_type,
-                    description: entity.description,
-                    mention_count: entity.mention_count,
-                    similarity: entity.similarity,
-                    aliases: entity.aliases,
-                    synthesis_summary: entity.synthesis_summary,
+                .take(40)
+                .map(|card| KGSearchRelationship {
+                    source: card.source,
+                    target: card.target,
+                    relationship_type: card.relationship_type,
+                    weight: card.weight,
+                    article_count: card.article_count,
                 })
                 .collect::<Vec<_>>();
 
-            let relationships = query_relationships(&conn, &entity_ids, 40)?;
-            let sources = query_sources(&conn, &entity_ids, 8)?;
+            let scored_ids = graph_entities
+                .iter()
+                .map(|entity| (entity.id, entity.score))
+                .collect::<Vec<_>>();
+            let sources = query_sources(&conn, &scored_ids, 8)?;
             let context = build_context(&sources);
 
             Ok(KGQueryResponse {
@@ -552,6 +553,7 @@ impl KnowledgeGraphService {
         run_blocking(move || {
             let conn = crate::db::open_connection(&*database_path)?;
             let entity_like = format!("%{}%", entity.to_lowercase());
+            let entity_norm = crate::db::normalize_alias(&entity);
 
             let row = conn
                 .query_row(
@@ -560,18 +562,18 @@ impl KnowledgeGraphService {
                     FROM kg_entities
                     WHERE lower(canonical_name) = lower(?1)
                        OR lower(canonical_name) LIKE ?2
-                       OR lower(COALESCE(aliases_json, '')) LIKE ?2
+                       OR id IN (SELECT entity_id FROM entity_aliases WHERE alias_norm = ?3)
                     ORDER BY
                         CASE
                             WHEN lower(canonical_name) = lower(?1) THEN 0
-                            WHEN lower(canonical_name) LIKE ?2 THEN 1
+                            WHEN id IN (SELECT entity_id FROM entity_aliases WHERE alias_norm = ?3) THEN 1
                             ELSE 2
                         END,
                         mention_count DESC,
                         canonical_name ASC
                     LIMIT 1
                     ",
-                    [&entity as &dyn rusqlite::ToSql, &entity_like],
+                    [&entity as &dyn rusqlite::ToSql, &entity_like, &entity_norm],
                     |row| {
                         Ok((
                             row.get::<_, i64>(0)?,
@@ -1329,6 +1331,7 @@ impl KnowledgeGraphService {
                         &relationship.relationship,
                         uid,
                         Some(&relationship.description),
+                        relationship.stance.as_deref(),
                     )
                     .await?;
                     total_relationships += 1;
@@ -1964,7 +1967,7 @@ impl KnowledgeGraphService {
                     .iter()
                     .any(|existing| normalize_name(existing) == normalize_name(&alias))
             {
-                aliases.push(alias);
+                aliases.push(alias.clone());
             }
 
             conn.execute(
@@ -1977,6 +1980,17 @@ impl KnowledgeGraphService {
                 ",
                 params![entity_id, serde_json::to_string(&aliases)?,],
             )?;
+
+            // Mirror into the normalized lookup table (source of truth for
+            // exact-match alias lookups).
+            let alias_norm = crate::db::normalize_alias(&alias);
+            if !alias_norm.is_empty() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO entity_aliases (entity_id, alias, alias_norm)
+                     VALUES (?1, ?2, ?3)",
+                    params![entity_id, alias, alias_norm],
+                )?;
+            }
 
             Ok(())
         })
@@ -2018,19 +2032,21 @@ impl KnowledgeGraphService {
         relationship_type: &str,
         article_uid: &str,
         description: Option<&str>,
+        stance: Option<&str>,
     ) -> Result<(), AppError> {
         let database_path = self.database_path.clone();
         let (relationship_type, source_id, target_id) =
             canonicalize_relationship(relationship_type, source_id, target_id);
         let article_uid = article_uid.to_string();
         let description = description.map(|value| value.trim().to_string());
+        let stance = stance.map(|value| value.to_string());
 
         run_blocking(move || {
             let conn = crate::db::open_connection(&*database_path)?;
             let existing = conn
                 .query_row(
                     "
-                    SELECT id, weight, source_articles_json, description
+                    SELECT id, weight, source_articles_json, description, stance
                     FROM kg_relationships
                     WHERE source_entity_id = ?1
                       AND target_entity_id = ?2
@@ -2043,12 +2059,15 @@ impl KnowledgeGraphService {
                             row.get::<_, Option<f64>>(1)?.unwrap_or(1.0),
                             row.get::<_, Option<String>>(2)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
                         ))
                     },
                 )
                 .optional()?;
 
-            if let Some((relationship_id, weight, raw_articles, existing_description)) = existing {
+            if let Some((relationship_id, weight, raw_articles, existing_description, existing_stance)) =
+                existing
+            {
                 let mut articles = parse_string_list(raw_articles);
                 if !articles.iter().any(|value| value == &article_uid) {
                     articles.push(article_uid);
@@ -2063,6 +2082,13 @@ impl KnowledgeGraphService {
                 } else {
                     description
                 };
+                // Disagreeing observations mark the edge contested rather than
+                // letting the last writer win — 'mixed' is a gap-analysis signal.
+                let next_stance = match (existing_stance, stance) {
+                    (Some(current), Some(new)) if current != new => Some("mixed".to_string()),
+                    (Some(current), _) => Some(current),
+                    (None, new) => new,
+                };
 
                 conn.execute(
                     "
@@ -2070,6 +2096,7 @@ impl KnowledgeGraphService {
                     SET weight = ?2,
                         source_articles_json = ?3,
                         description = ?4,
+                        stance = ?5,
                         updated_at = datetime('now')
                     WHERE id = ?1
                     ",
@@ -2078,6 +2105,7 @@ impl KnowledgeGraphService {
                         weight + 1.0,
                         serde_json::to_string(&articles)?,
                         next_description,
+                        next_stance,
                     ],
                 )?;
             } else {
@@ -2085,8 +2113,8 @@ impl KnowledgeGraphService {
                     "
                     INSERT INTO kg_relationships (
                         source_entity_id, target_entity_id, relationship_type,
-                        description, weight, source_articles_json, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, 1.0, ?5, datetime('now'))
+                        description, weight, source_articles_json, stance, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, 1.0, ?5, ?6, datetime('now'))
                     ",
                     params![
                         source_id,
@@ -2094,6 +2122,7 @@ impl KnowledgeGraphService {
                         relationship_type,
                         description,
                         serde_json::to_string(&vec![article_uid])?,
+                        stance,
                     ],
                 )?;
             }
@@ -2252,7 +2281,7 @@ impl KnowledgeGraphService {
     ) -> Result<KGEntitySynthesis, AppError> {
         let database_path = self.database_path.clone();
         let entity_name = entity_name.trim().to_string();
-        let entity_like = format!("%{}%", entity_name.to_lowercase());
+        let entity_norm = crate::db::normalize_alias(&entity_name);
         let entity_name_for_error = entity_name.clone();
 
         run_blocking(move || {
@@ -2266,11 +2295,11 @@ impl KnowledgeGraphService {
                     FROM kg_entity_syntheses s
                     JOIN kg_entities e ON e.id = s.entity_id
                     WHERE LOWER(e.canonical_name) = LOWER(?1)
-                       OR LOWER(COALESCE(e.aliases_json, '')) LIKE ?2
+                       OR e.id IN (SELECT entity_id FROM entity_aliases WHERE alias_norm = ?2)
                     ORDER BY e.mention_count DESC
                     LIMIT 1
                     ",
-                    params![entity_name, entity_like],
+                    params![entity_name, entity_norm],
                     |row| {
                         Ok((
                             row.get::<_, i64>(1)?,    // entity_id
@@ -2532,6 +2561,7 @@ impl KnowledgeGraphService {
             entity_summaries,
             type_distribution,
             relationship_stats,
+            contested_relationships,
             isolated_entities,
             entities_reviewed,
         ) = run_blocking(move || {
@@ -2592,26 +2622,97 @@ impl KnowledgeGraphService {
             };
 
             let mut stmt = conn.prepare(&format!(
-                "SELECT relationship_type, COUNT(*)
+                "SELECT relationship_type, COALESCE(stance, 'unclassified'), COUNT(*)
                      FROM kg_relationships
                      WHERE source_entity_id IN {WS_ENTITY_SCOPE}
                        AND target_entity_id IN {WS_ENTITY_SCOPE}
-                     GROUP BY relationship_type
+                     GROUP BY relationship_type, COALESCE(stance, 'unclassified')
                      ORDER BY COUNT(*) DESC
-                     LIMIT 10"
+                     LIMIT 15"
             ))?;
             let rows = stmt.query_map([workspace_id, workspace_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
             })?;
             let mut rel_parts = Vec::new();
             for row in rows {
-                let (rel_type, c) = row?;
-                rel_parts.push(format!("- {rel_type}: {c}"));
+                let (rel_type, stance, c) = row?;
+                rel_parts.push(format!("- {rel_type} [{stance}]: {c}"));
             }
             let relationship_stats = if rel_parts.is_empty() {
                 "(no relationships)".to_string()
             } else {
                 rel_parts.join("\n")
+            };
+
+            // Contested claims: edges marked 'mixed' by disagreeing
+            // observations, plus entity pairs carrying edges with opposing
+            // stances — the strongest contradiction signal for gap analysis.
+            let mut contested_parts = Vec::new();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT es.canonical_name, et.canonical_name, r.relationship_type, r.weight
+                     FROM kg_relationships r
+                     JOIN kg_entities es ON es.id = r.source_entity_id
+                     JOIN kg_entities et ON et.id = r.target_entity_id
+                     WHERE r.stance = 'mixed'
+                       AND r.source_entity_id IN {WS_ENTITY_SCOPE}
+                       AND r.target_entity_id IN {WS_ENTITY_SCOPE}
+                     ORDER BY r.weight DESC
+                     LIMIT 10"
+            ))?;
+            let rows = stmt.query_map([workspace_id, workspace_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<f64>>(3)?.unwrap_or(1.0),
+                ))
+            })?;
+            for row in rows {
+                let (source, target, rel_type, weight) = row?;
+                contested_parts.push(format!(
+                    "- {source} --[{rel_type}]--> {target}: sources disagree (mixed, w{weight:.0})"
+                ));
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e1s.canonical_name, e1t.canonical_name,
+                        r1.relationship_type, r1.stance, r2.relationship_type, r2.stance
+                     FROM kg_relationships r1
+                     JOIN kg_relationships r2 ON r1.id < r2.id
+                      AND ((r2.source_entity_id = r1.source_entity_id AND r2.target_entity_id = r1.target_entity_id)
+                        OR (r2.source_entity_id = r1.target_entity_id AND r2.target_entity_id = r1.source_entity_id))
+                     JOIN kg_entities e1s ON e1s.id = r1.source_entity_id
+                     JOIN kg_entities e1t ON e1t.id = r1.target_entity_id
+                     WHERE r1.stance IN ('supports', 'contradicts')
+                       AND r2.stance IN ('supports', 'contradicts')
+                       AND r1.stance != r2.stance
+                       AND r1.source_entity_id IN {WS_ENTITY_SCOPE}
+                       AND r1.target_entity_id IN {WS_ENTITY_SCOPE}
+                     LIMIT 10"
+            ))?;
+            let rows = stmt.query_map([workspace_id, workspace_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                ))
+            })?;
+            for row in rows {
+                let (source, target, rel1, stance1, rel2, stance2) = row?;
+                contested_parts.push(format!(
+                    "- {source} vs {target}: {rel1} ({stance1}) conflicts with {rel2} ({stance2})"
+                ));
+            }
+            let contested_relationships = if contested_parts.is_empty() {
+                "(none detected)".to_string()
+            } else {
+                contested_parts.join("\n")
             };
 
             let mut stmt = conn.prepare(&format!(
@@ -2640,6 +2741,7 @@ impl KnowledgeGraphService {
                 entity_summaries,
                 type_distribution,
                 relationship_stats,
+                contested_relationships,
                 isolated_entities,
                 count,
             ))
@@ -2650,6 +2752,10 @@ impl KnowledgeGraphService {
         variables.insert("entity_summaries".to_string(), entity_summaries);
         variables.insert("type_distribution".to_string(), type_distribution);
         variables.insert("relationship_stats".to_string(), relationship_stats);
+        variables.insert(
+            "contested_relationships".to_string(),
+            contested_relationships,
+        );
         variables.insert("isolated_entities".to_string(), isolated_entities);
         insert_workspace_prompt_vars(&mut variables, &context);
 
@@ -3541,6 +3647,272 @@ impl KnowledgeGraphService {
         })
         .await
     }
+
+    // ---- Relationship stance backfill -------------------------------------
+    //
+    // Classifies existing edges (stance IS NULL) from their stored description
+    // and compiled evidence via the local LLM. Failures leave stance NULL, so
+    // the next run naturally resumes where this one left off.
+
+    pub fn get_stance_backfill_status(&self) -> Result<KGStanceBackfillStatus, AppError> {
+        let state = self.stance_backfill_state.lock().map_err(|_| {
+            AppError::Internal("stance backfill state is poisoned".to_string())
+        })?;
+        Ok(state.clone())
+    }
+
+    fn update_stance_backfill(
+        &self,
+        updater: impl FnOnce(&mut KGStanceBackfillStatus) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let mut state = self.stance_backfill_state.lock().map_err(|_| {
+            AppError::Internal("stance backfill state is poisoned".to_string())
+        })?;
+        updater(&mut state)
+    }
+
+    pub fn request_stance_backfill_stop(&self) -> Result<KGStanceBackfillStatus, AppError> {
+        self.update_stance_backfill(|state| {
+            if state.running {
+                state.stop_requested = true;
+            }
+            Ok(())
+        })?;
+        self.get_stance_backfill_status()
+    }
+
+    pub async fn count_stance_candidates(&self) -> Result<i64, AppError> {
+        let database_path = self.database_path.clone();
+        run_blocking(move || {
+            let conn = crate::db::open_connection(&*database_path)?;
+            let count = conn.query_row(
+                "SELECT COUNT(*) FROM kg_relationships WHERE stance IS NULL",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            Ok(count)
+        })
+        .await
+    }
+
+    pub async fn start_stance_backfill(
+        &self,
+        batch_size: u32,
+    ) -> Result<KGStanceBackfillStartResponse, AppError> {
+        let candidates = self.count_stance_candidates().await?;
+        let actual_batch = candidates.min(i64::from(batch_size.max(1)));
+
+        self.update_stance_backfill(|state| {
+            if state.running {
+                return Err(AppError::Conflict(
+                    "Stance backfill already in progress".to_string(),
+                ));
+            }
+            if actual_batch > 0 {
+                *state = KGStanceBackfillStatus {
+                    running: true,
+                    total: actual_batch,
+                    ..KGStanceBackfillStatus::default()
+                };
+            } else {
+                *state = KGStanceBackfillStatus::default();
+            }
+            Ok(())
+        })?;
+
+        if actual_batch <= 0 {
+            return Ok(KGStanceBackfillStartResponse {
+                status: "skipped".to_string(),
+                message: "No relationships awaiting stance classification.".to_string(),
+                total_relationships: 0,
+            });
+        }
+
+        let service = self.clone();
+        tokio::spawn(async move {
+            let finisher = service.clone();
+            let handle = tokio::spawn(async move {
+                service.run_stance_backfill(batch_size.max(1)).await;
+            });
+            if let Err(error) = handle.await {
+                let message = if error.is_panic() {
+                    "stance backfill worker panicked".to_string()
+                } else {
+                    format!("stance backfill worker stopped unexpectedly: {error}")
+                };
+                error!("{message}");
+                let _ = finisher.finish_stance_backfill(Some(message));
+            }
+        });
+
+        Ok(KGStanceBackfillStartResponse {
+            status: "started".to_string(),
+            message: format!("Stance classification started for up to {actual_batch} relationships"),
+            total_relationships: actual_batch,
+        })
+    }
+
+    fn finish_stance_backfill(&self, error_message: Option<String>) -> Result<(), AppError> {
+        self.update_stance_backfill(|state| {
+            state.running = false;
+            state.stop_requested = false;
+            if let Some(error_message) = error_message {
+                state.error = Some(error_message);
+            }
+            Ok(())
+        })
+    }
+
+    async fn run_stance_backfill(self, batch_size: u32) {
+        let ids: Vec<i64> = {
+            let database_path = self.database_path.clone();
+            let limit = i64::from(batch_size);
+            match run_blocking(move || {
+                let conn = crate::db::open_connection(&*database_path)?;
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM kg_relationships
+                     WHERE stance IS NULL
+                     ORDER BY weight DESC, id ASC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map([limit], |row| row.get::<_, i64>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            {
+                Ok(ids) => ids,
+                Err(error) => {
+                    error!("stance backfill failed to load candidates: {error}");
+                    let _ = self.finish_stance_backfill(Some(error.to_string()));
+                    return;
+                }
+            }
+        };
+
+        for relationship_id in ids {
+            let stop = self
+                .get_stance_backfill_status()
+                .map(|state| state.stop_requested)
+                .unwrap_or(true);
+            if stop {
+                info!("stance backfill stopped on request");
+                break;
+            }
+
+            match self.classify_relationship_stance(relationship_id).await {
+                Ok(()) => {
+                    let _ = self.update_stance_backfill(|state| {
+                        state.processed += 1;
+                        state.classified += 1;
+                        Ok(())
+                    });
+                }
+                Err(error) => {
+                    warn!("stance classification failed for relationship {relationship_id}: {error}");
+                    let _ = self.update_stance_backfill(|state| {
+                        state.processed += 1;
+                        state.failed += 1;
+                        Ok(())
+                    });
+                }
+            }
+        }
+
+        let _ = self.finish_stance_backfill(None);
+    }
+
+    async fn classify_relationship_stance(&self, relationship_id: i64) -> Result<(), AppError> {
+        let database_path = self.database_path.clone();
+        let rel_info = run_blocking(move || {
+            let conn = crate::db::open_connection(&*database_path)?;
+            let row = conn.query_row(
+                "
+                SELECT src.canonical_name, COALESCE(src.entity_type, 'UNKNOWN'),
+                       tgt.canonical_name, COALESCE(tgt.entity_type, 'UNKNOWN'),
+                       rel.relationship_type, rel.description, rel.evidence_summary
+                FROM kg_relationships rel
+                JOIN kg_entities src ON src.id = rel.source_entity_id
+                JOIN kg_entities tgt ON tgt.id = rel.target_entity_id
+                WHERE rel.id = ?1
+                ",
+                [relationship_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                    ))
+                },
+            )?;
+            Ok(row)
+        })
+        .await?;
+        let (source_name, source_type, target_name, target_type, rel_type, description, evidence) =
+            rel_info;
+
+        let mut variables = BTreeMap::new();
+        variables.insert("source_entity".to_string(), source_name);
+        variables.insert("source_type".to_string(), source_type);
+        variables.insert("target_entity".to_string(), target_name);
+        variables.insert("target_type".to_string(), target_type);
+        variables.insert("relationship_type".to_string(), rel_type);
+        variables.insert(
+            "relationship_description".to_string(),
+            description
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "(no description recorded)".to_string()),
+        );
+        variables.insert(
+            "evidence_summary".to_string(),
+            evidence
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "(none compiled)".to_string()),
+        );
+        let research_context = self.research_context().await;
+        insert_workspace_prompt_vars(&mut variables, &research_context);
+
+        let response = self
+            .llm_service
+            .execute_prompt(
+                "stance_classification",
+                variables,
+                None,
+                LlmOutputMode::Json,
+            )
+            .await?;
+        let json_output = response.json_output.ok_or_else(|| {
+            AppError::Internal("stance_classification did not return JSON output".to_string())
+        })?;
+        let output: StanceClassificationOutput =
+            serde_json::from_value(json_output).map_err(|error| {
+                AppError::Internal(format!("invalid stance_classification output: {error}"))
+            })?;
+
+        // Low-confidence or out-of-enum answers degrade to neutral rather than
+        // recording a shaky polarity.
+        let stance = match output.stance.trim().to_lowercase().as_str() {
+            polarity @ ("supports" | "contradicts") if output.confidence >= 0.6 => {
+                polarity.to_string()
+            }
+            _ => "neutral".to_string(),
+        };
+
+        let database_path = self.database_path.clone();
+        run_blocking(move || {
+            let conn = crate::db::open_connection(&*database_path)?;
+            conn.execute(
+                "UPDATE kg_relationships SET stance = ?, updated_at = datetime('now') WHERE id = ?",
+                params![stance, relationship_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 struct SynthesisContext {
@@ -3589,119 +3961,85 @@ fn empty_prompt_value(value: &str) -> String {
     }
 }
 
-fn query_entities(
+/// Fill in the display fields (description, aliases, synthesis summary) for
+/// entities reached by graph traversal, preserving their score order.
+fn hydrate_entities(
     conn: &Connection,
-    query: &str,
-    limit: i64,
-) -> Result<Vec<MatchedEntity>, anyhow::Error> {
-    let query_like = format!("%{}%", query.to_lowercase());
-    let query_prefix = format!("{}%", query.to_lowercase());
-
-    let mut stmt = conn.prepare(
-        "
-        SELECT e.id, e.canonical_name, e.entity_type, e.description, e.mention_count,
-               e.aliases_json, s.summary
-        FROM kg_entities e
-        LEFT JOIN kg_entity_syntheses s ON s.entity_id = e.id
-        WHERE lower(e.canonical_name) LIKE ?1
-           OR lower(COALESCE(e.aliases_json, '')) LIKE ?1
-        ORDER BY
-            CASE
-                WHEN lower(e.canonical_name) = lower(?2) THEN 0
-                WHEN lower(e.canonical_name) LIKE ?3 THEN 1
-                ELSE 2
-            END,
-            e.mention_count DESC,
-            e.canonical_name ASC
-        LIMIT ?4
-        ",
-    )?;
-
-    let rows = stmt.query_map(
-        [
-            &query_like as &dyn rusqlite::ToSql,
-            &query,
-            &query_prefix,
-            &limit,
-        ],
-        |row| {
-            let name: String = row.get(1)?;
-            let aliases = parse_string_list(row.get::<_, Option<String>>(5)?);
-            Ok(MatchedEntity {
-                id: row.get(0)?,
-                similarity: compute_similarity(query, &name, &aliases),
-                name,
-                entity_type: row
-                    .get::<_, Option<String>>(2)?
-                    .unwrap_or_else(|| "UNKNOWN".to_string()),
-                description: row.get(3)?,
-                mention_count: row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                aliases,
-                synthesis_summary: row.get(6)?,
-            })
-        },
-    )?;
-
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-fn query_relationships(
-    conn: &Connection,
-    entity_ids: &[i64],
-    limit: i64,
-) -> Result<Vec<KGSearchRelationship>, anyhow::Error> {
-    if entity_ids.is_empty() {
+    graph_entities: &[graph_rag::GraphEntity],
+) -> Result<Vec<KGSearchEntity>, anyhow::Error> {
+    if graph_entities.is_empty() {
         return Ok(Vec::new());
     }
 
-    let placeholders = vec!["?"; entity_ids.len()].join(", ");
+    let placeholders = vec!["?"; graph_entities.len()].join(", ");
     let sql = format!(
         "
-        SELECT src.canonical_name, tgt.canonical_name, rel.relationship_type, rel.weight,
-               rel.source_articles_json
-        FROM kg_relationships rel
-        JOIN kg_entities src ON src.id = rel.source_entity_id
-        JOIN kg_entities tgt ON tgt.id = rel.target_entity_id
-        WHERE rel.source_entity_id IN ({placeholders})
-           OR rel.target_entity_id IN ({placeholders})
-        ORDER BY rel.weight DESC, src.canonical_name ASC, tgt.canonical_name ASC
-        LIMIT ?
+        SELECT e.id, e.description, e.aliases_json, e.mention_count, s.summary
+        FROM kg_entities e
+        LEFT JOIN kg_entity_syntheses s ON s.entity_id = e.id
+        WHERE e.id IN ({placeholders})
         "
     );
-
-    let mut params = entity_ids
+    let params = graph_entities
         .iter()
-        .copied()
-        .map(Value::Integer)
+        .map(|entity| Value::Integer(entity.id))
         .collect::<Vec<_>>();
-    params.extend(entity_ids.iter().copied().map(Value::Integer));
-    params.push(Value::Integer(limit));
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-        let source_articles = parse_string_list(row.get::<_, Option<String>>(4)?);
-        Ok(KGSearchRelationship {
-            source: row.get(0)?,
-            target: row.get(1)?,
-            relationship_type: row.get(2)?,
-            weight: row.get::<_, Option<f64>>(3)?.unwrap_or(1.0),
-            article_count: source_articles.len() as i64,
-        })
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
     })?;
 
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut details = HashMap::new();
+    for row in rows {
+        let (id, description, aliases_json, mention_count, summary) = row?;
+        details.insert(
+            id,
+            (
+                description,
+                parse_string_list(aliases_json),
+                mention_count.unwrap_or(0),
+                summary,
+            ),
+        );
+    }
+
+    Ok(graph_entities
+        .iter()
+        .map(|entity| {
+            let (description, aliases, mention_count, synthesis_summary) = details
+                .remove(&entity.id)
+                .unwrap_or((None, Vec::new(), 0, None));
+            KGSearchEntity {
+                name: entity.name.clone(),
+                entity_type: entity.entity_type.clone(),
+                description,
+                mention_count,
+                similarity: Some(entity.score),
+                aliases,
+                synthesis_summary,
+            }
+        })
+        .collect())
 }
 
 fn query_sources(
     conn: &Connection,
-    entity_ids: &[i64],
-    limit: i64,
+    scored_entity_ids: &[(i64, f64)],
+    limit: usize,
 ) -> Result<Vec<KGSearchSource>, anyhow::Error> {
-    if entity_ids.is_empty() {
+    if scored_entity_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let score_by_id: HashMap<i64, f64> = scored_entity_ids.iter().copied().collect();
 
-    let placeholders = vec!["?"; entity_ids.len()].join(", ");
+    let placeholders = vec!["?"; scored_entity_ids.len()].join(", ");
     let sql = format!(
         "
         SELECT DISTINCT kae.article_uid,
@@ -3709,7 +4047,8 @@ fn query_sources(
                art.url,
                COALESCE(ac.content, kae.context, kae.mention_text, ''),
                COALESCE(ac.chunk_index, kae.chunk_index, 0),
-               COALESCE(ac.chunk_type, 'kg_context')
+               COALESCE(ac.chunk_type, 'kg_context'),
+               kae.entity_id
         FROM kg_article_entities kae
         JOIN haie_rev art ON art.uid = kae.article_uid
         LEFT JOIN article_chunks ac
@@ -3717,16 +4056,14 @@ fn query_sources(
          AND ac.chunk_index = kae.chunk_index
         WHERE kae.entity_id IN ({placeholders})
         ORDER BY COALESCE(art.reg_date, '') DESC, kae.article_uid ASC, COALESCE(ac.chunk_index, kae.chunk_index, 0) ASC
-        LIMIT ?
+        LIMIT 500
         "
     );
 
-    let mut params = entity_ids
+    let params = scored_entity_ids
         .iter()
-        .copied()
-        .map(Value::Integer)
+        .map(|(id, _)| Value::Integer(*id))
         .collect::<Vec<_>>();
-    params.push(Value::Integer(limit));
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
@@ -3734,17 +4071,52 @@ fn query_sources(
         let chunk_type = row
             .get::<_, Option<String>>(5)?
             .unwrap_or_else(|| "kg_context".to_string());
-        Ok(KGSearchSource {
-            article_uid: row.get(0)?,
-            title: row.get(1)?,
-            url: row.get(2)?,
-            chunk_content: truncate_text(row.get::<_, Option<String>>(3)?.unwrap_or_default(), 320),
-            similarity: 1.0,
-            chunk_reference: format!("{chunk_type} #{chunk_index}"),
-        })
+        let entity_id = row.get::<_, i64>(6)?;
+        Ok((
+            entity_id,
+            chunk_index,
+            KGSearchSource {
+                article_uid: row.get(0)?,
+                title: row.get(1)?,
+                url: row.get(2)?,
+                chunk_content: truncate_text(
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    320,
+                ),
+                similarity: 1.0,
+                chunk_reference: format!("{chunk_type} #{chunk_index}"),
+            },
+        ))
     })?;
 
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    // Rank by the graph score of the linking entity (recency breaks ties via
+    // the SQL ordering), deduplicating chunks reachable through several
+    // entities.
+    let mut best: HashMap<(String, i64), (f64, usize, KGSearchSource)> = HashMap::new();
+    for (order, row) in rows.enumerate() {
+        let (entity_id, chunk_index, mut source) = row?;
+        let score = score_by_id.get(&entity_id).copied().unwrap_or(0.0);
+        source.similarity = score.min(1.0);
+        let key = (source.article_uid.clone(), chunk_index);
+        match best.get(&key) {
+            Some((existing_score, _, _)) if *existing_score >= score => {}
+            _ => {
+                best.insert(key, (score, order, source));
+            }
+        }
+    }
+
+    let mut ranked: Vec<(f64, usize, KGSearchSource)> = best.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
+    Ok(ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, source)| source)
+        .collect())
 }
 
 fn build_context(sources: &[KGSearchSource]) -> Option<String> {
@@ -4970,30 +5342,211 @@ fn graph_entity_filter_sql(alias: &str) -> String {
     WIKI_ENTITY_FILTER_SQL.replace("e.", &format!("{alias}."))
 }
 
-/// Passive relationship phrasings and their active counterparts. A passive
-/// match flips the edge direction so "B developed by A" and "A develops B"
-/// land on the same row.
-const PASSIVE_RELATIONSHIP_FORMS: [(&str, &str); 14] = [
-    ("developed by", "develops"),
-    ("used by", "uses"),
-    ("caused by", "causes"),
-    ("influenced by", "influences"),
-    ("regulated by", "regulates"),
-    ("proposed by", "proposes"),
-    ("applied by", "applies"),
-    ("created by", "creates"),
-    ("introduced by", "introduces"),
-    ("evaluated by", "evaluates"),
-    ("supported by", "supports"),
-    ("funded by", "funds"),
-    ("studied by", "studies"),
-    ("addressed by", "addresses"),
+/// The closed relationship vocabulary the extraction prompt is
+/// grammar-constrained to (see the `relationship` enum in
+/// prompts/entity_extraction.yaml — a unit test keeps the two in sync).
+/// "relates to" is the deliberate fallback so the grammar never forces a
+/// semantically wrong verb.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const RELATIONSHIP_VOCABULARY: [&str; 23] = [
+    "develops",
+    "uses",
+    "evaluates",
+    "causes",
+    "influences",
+    "regulates",
+    "proposes",
+    "applies",
+    "creates",
+    "introduces",
+    "supports",
+    "funds",
+    "studies",
+    "addresses",
+    "requires",
+    "enables",
+    "improves",
+    "mitigates",
+    "threatens",
+    "measures",
+    "contradicts",
+    "part of",
+    "relates to",
+];
+
+/// Surface forms mapped onto the closed vocabulary: (surface, canonical,
+/// flips source/target). Passive phrasings flip the edge direction so
+/// "B developed by A" and "A develops B" land on the same row; synonym rows
+/// collapse verbs that fragment the same fact across edges. Every canonical
+/// value is a member of RELATIONSHIP_VOCABULARY and never itself a key, so
+/// canonicalization is idempotent (asserted in tests). Unknown verbs pass
+/// through untouched — merging is irreversible, so only clear synonyms are
+/// listed here.
+const RELATIONSHIP_SYNONYMS: &[(&str, &str, bool)] = &[
+    // Passive forms (flip direction).
+    ("developed by", "develops", true),
+    ("built by", "develops", true),
+    ("designed by", "develops", true),
+    ("trained by", "develops", true),
+    ("used by", "uses", true),
+    ("employed by", "uses", true),
+    ("utilized by", "uses", true),
+    ("adopted by", "uses", true),
+    ("caused by", "causes", true),
+    ("driven by", "causes", true),
+    ("influenced by", "influences", true),
+    ("affected by", "influences", true),
+    ("impacted by", "influences", true),
+    ("shaped by", "influences", true),
+    ("regulated by", "regulates", true),
+    ("governed by", "regulates", true),
+    ("overseen by", "regulates", true),
+    ("proposed by", "proposes", true),
+    ("recommended by", "proposes", true),
+    ("applied by", "applies", true),
+    ("created by", "creates", true),
+    ("introduced by", "introduces", true),
+    ("evaluated by", "evaluates", true),
+    ("assessed by", "evaluates", true),
+    ("tested by", "evaluates", true),
+    ("validated by", "evaluates", true),
+    ("supported by", "supports", true),
+    ("endorsed by", "supports", true),
+    ("funded by", "funds", true),
+    ("studied by", "studies", true),
+    ("examined by", "studies", true),
+    ("analyzed by", "studies", true),
+    ("analysed by", "studies", true),
+    ("investigated by", "studies", true),
+    ("addressed by", "addresses", true),
+    ("required by", "requires", true),
+    ("enabled by", "enables", true),
+    ("facilitated by", "enables", true),
+    ("improved by", "improves", true),
+    ("enhanced by", "improves", true),
+    ("mitigated by", "mitigates", true),
+    ("reduced by", "mitigates", true),
+    ("prevented by", "mitigates", true),
+    ("threatened by", "threatens", true),
+    ("undermined by", "threatens", true),
+    ("measured by", "measures", true),
+    ("contradicted by", "contradicts", true),
+    ("disputed by", "contradicts", true),
+    // Composition phrasings where the natural verb points the other way.
+    ("includes", "part of", true),
+    ("contains", "part of", true),
+    ("comprises", "part of", true),
+    ("encompasses", "part of", true),
+    // Synonyms (no flip).
+    ("builds", "develops", false),
+    ("designs", "develops", false),
+    ("constructs", "develops", false),
+    ("trains", "develops", false),
+    ("employs", "uses", false),
+    ("utilizes", "uses", false),
+    ("utilises", "uses", false),
+    ("leverages", "uses", false),
+    ("adopts", "uses", false),
+    ("assesses", "evaluates", false),
+    ("tests", "evaluates", false),
+    ("validates", "evaluates", false),
+    ("audits", "evaluates", false),
+    ("critiques", "evaluates", false),
+    ("produces", "causes", false),
+    ("generates", "causes", false),
+    ("leads to", "causes", false),
+    ("results in", "causes", false),
+    ("contributes to", "causes", false),
+    ("induces", "causes", false),
+    ("triggers", "causes", false),
+    ("exacerbates", "causes", false),
+    ("affects", "influences", false),
+    ("impacts", "influences", false),
+    ("shapes", "influences", false),
+    ("alters", "influences", false),
+    ("modifies", "influences", false),
+    ("governs", "regulates", false),
+    ("oversees", "regulates", false),
+    ("recommends", "proposes", false),
+    ("suggests", "proposes", false),
+    ("advocates", "proposes", false),
+    ("advocates for", "proposes", false),
+    ("calls for", "proposes", false),
+    ("argues for", "proposes", false),
+    ("establishes", "creates", false),
+    ("founds", "creates", false),
+    ("presents", "introduces", false),
+    ("describes", "introduces", false),
+    ("outlines", "introduces", false),
+    ("endorses", "supports", false),
+    ("promotes", "supports", false),
+    ("reinforces", "supports", false),
+    ("strengthens", "supports", false),
+    ("sponsors", "funds", false),
+    ("finances", "funds", false),
+    ("examines", "studies", false),
+    ("analyzes", "studies", false),
+    ("analyses", "studies", false),
+    ("investigates", "studies", false),
+    ("explores", "studies", false),
+    ("discusses", "studies", false),
+    ("reviews", "studies", false),
+    ("tackles", "addresses", false),
+    ("targets", "addresses", false),
+    ("focuses on", "addresses", false),
+    ("deals with", "addresses", false),
+    ("responds to", "addresses", false),
+    ("needs", "requires", false),
+    ("depends on", "requires", false),
+    ("necessitates", "requires", false),
+    ("demands", "requires", false),
+    ("relies on", "requires", false),
+    ("facilitates", "enables", false),
+    ("allows", "enables", false),
+    ("permits", "enables", false),
+    ("empowers", "enables", false),
+    ("enhances", "improves", false),
+    ("augments", "improves", false),
+    ("advances", "improves", false),
+    ("benefits", "improves", false),
+    ("reduces", "mitigates", false),
+    ("alleviates", "mitigates", false),
+    ("minimizes", "mitigates", false),
+    ("prevents", "mitigates", false),
+    ("protects against", "mitigates", false),
+    ("limits", "mitigates", false),
+    ("endangers", "threatens", false),
+    ("undermines", "threatens", false),
+    ("jeopardizes", "threatens", false),
+    ("harms", "threatens", false),
+    ("compromises", "threatens", false),
+    ("violates", "threatens", false),
+    ("quantifies", "measures", false),
+    ("tracks", "measures", false),
+    ("monitors", "measures", false),
+    ("disputes", "contradicts", false),
+    ("conflicts with", "contradicts", false),
+    ("opposes", "contradicts", false),
+    ("refutes", "contradicts", false),
+    ("disagrees with", "contradicts", false),
+    ("is part of", "part of", false),
+    ("belongs to", "part of", false),
+    ("component of", "part of", false),
+    ("related to", "relates to", false),
+    ("associated with", "relates to", false),
+    ("linked to", "relates to", false),
+    ("correlates with", "relates to", false),
+    ("connected to", "relates to", false),
+    ("interacts with", "relates to", false),
+    ("involves", "relates to", false),
 ];
 
 /// Canonical form of a relationship edge: trimmed, lowercased,
-/// whitespace-collapsed, with passive voice rewritten as active (which swaps
-/// source and target). LLM extraction is not consistent about voice, and
-/// without this the same fact accumulates as two separate edges.
+/// whitespace-collapsed, then mapped through RELATIONSHIP_SYNONYMS — passive
+/// phrasings rewrite to active voice and swap source/target; synonyms collapse
+/// onto the closed vocabulary. LLM extraction is not consistent about voice or
+/// verb choice, and without this the same fact accumulates as separate edges.
+/// Unknown verbs are kept (lowercased) rather than dropped or forced.
 pub(crate) fn canonicalize_relationship(
     relationship_type: &str,
     source_id: i64,
@@ -5006,11 +5559,15 @@ pub(crate) fn canonicalize_relationship(
         .collect::<Vec<_>>()
         .join(" ");
 
-    if let Some((_, active)) = PASSIVE_RELATIONSHIP_FORMS
+    if let Some((_, canonical, flip)) = RELATIONSHIP_SYNONYMS
         .iter()
-        .find(|(passive, _)| *passive == normalized)
+        .find(|(surface, _, _)| *surface == normalized)
     {
-        return ((*active).to_string(), target_id, source_id);
+        return if *flip {
+            ((*canonical).to_string(), target_id, source_id)
+        } else {
+            ((*canonical).to_string(), source_id, target_id)
+        };
     }
 
     (normalized, source_id, target_id)
@@ -5061,6 +5618,16 @@ fn validate_extraction(extraction: &mut ChunkExtraction) {
             && entity_names.contains(&normalize_name(&relationship.source))
             && entity_names.contains(&normalize_name(&relationship.target))
     });
+
+    // Keep only valid stance values; anything else (including provider paths
+    // that drop the schema constraint) degrades to "no stance".
+    for relationship in &mut extraction.relationships {
+        relationship.stance = relationship
+            .stance
+            .take()
+            .map(|stance| stance.trim().to_lowercase())
+            .filter(|stance| matches!(stance.as_str(), "supports" | "contradicts" | "neutral"));
+    }
 }
 
 fn is_metadata_entity_name(value: &str) -> bool {
@@ -5272,30 +5839,6 @@ fn parse_string_list(raw: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn compute_similarity(query: &str, canonical_name: &str, aliases: &[String]) -> Option<f64> {
-    let query = query.to_lowercase();
-    let name = canonical_name.to_lowercase();
-    if name == query {
-        return Some(1.0);
-    }
-    if name.starts_with(&query) {
-        return Some(0.95);
-    }
-    if name.contains(&query) {
-        return Some(0.85);
-    }
-    if aliases.iter().any(|alias| alias.to_lowercase() == query) {
-        return Some(0.9);
-    }
-    if aliases
-        .iter()
-        .any(|alias| alias.to_lowercase().contains(&query))
-    {
-        return Some(0.8);
-    }
-    None
-}
-
 fn truncate_text(value: String, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
         return value;
@@ -5314,9 +5857,10 @@ fn json_object<const N: usize>(pairs: [(&str, JsonValue); N]) -> Map<String, Jso
 #[cfg(test)]
 mod tests {
     use super::{
-        GraphLayoutMode, KG_TEXT_MAX_CHARS, KG_TEXT_TAIL_CHARS, apply_graph_layout, bound_kg_text,
-        canonicalize_relationship, is_metadata_entity_name, json_object, query_graph_data_sync,
-        validate_extraction, validate_synthesis_output,
+        GraphLayoutMode, KG_TEXT_MAX_CHARS, KG_TEXT_TAIL_CHARS, RELATIONSHIP_SYNONYMS,
+        RELATIONSHIP_VOCABULARY, apply_graph_layout, bound_kg_text, canonicalize_relationship,
+        is_metadata_entity_name, json_object, query_graph_data_sync, validate_extraction,
+        validate_synthesis_output,
     };
     use crate::models::knowledge_graph::{
         ChunkExtraction, ExtractedEntity, ExtractedRelationship, KGGraphDataQuery, KGGraphEdge,
@@ -5364,6 +5908,81 @@ mod tests {
             canonicalize_relationship(&rel, src, tgt),
             (rel.clone(), src, tgt)
         );
+    }
+
+    #[test]
+    fn relationship_synonyms_collapse_onto_vocabulary() {
+        assert_eq!(
+            canonicalize_relationship("Examines", 1, 2),
+            ("studies".to_string(), 1, 2)
+        );
+        assert_eq!(
+            canonicalize_relationship("leads to", 1, 2),
+            ("causes".to_string(), 1, 2)
+        );
+        assert_eq!(
+            canonicalize_relationship("undermines", 1, 2),
+            ("threatens".to_string(), 1, 2)
+        );
+        // Composition phrasings flip direction onto "part of".
+        assert_eq!(
+            canonicalize_relationship("includes", 1, 2),
+            ("part of".to_string(), 2, 1)
+        );
+    }
+
+    #[test]
+    fn relationship_unknown_types_pass_through() {
+        // Demo-seeder snake_case types and genuinely novel verbs must survive
+        // untouched (merging is irreversible; keeping is safe).
+        for oov in ["requires_prespecification", "distinguishes", "grants waiver for"] {
+            assert_eq!(
+                canonicalize_relationship(oov, 1, 2),
+                (oov.to_string(), 1, 2)
+            );
+        }
+    }
+
+    #[test]
+    fn relationship_canonicalization_is_idempotent_over_all_synonyms() {
+        for (surface, _, _) in RELATIONSHIP_SYNONYMS {
+            let (canonical, src, tgt) = canonicalize_relationship(surface, 1, 2);
+            assert!(
+                RELATIONSHIP_VOCABULARY.contains(&canonical.as_str()),
+                "{surface} maps to {canonical}, which is not in the vocabulary"
+            );
+            assert_eq!(
+                canonicalize_relationship(&canonical, src, tgt),
+                (canonical.clone(), src, tgt),
+                "canonical form {canonical} must be a fixed point"
+            );
+        }
+    }
+
+    #[test]
+    fn extraction_prompt_enum_matches_vocabulary() {
+        // The YAML schema grammar-constrains the local model; keep it in
+        // lockstep with the Rust vocabulary.
+        let yaml: serde_yaml::Value =
+            serde_yaml::from_str(include_str!("../../prompts/entity_extraction.yaml"))
+                .expect("parse entity_extraction.yaml");
+        let enum_values: Vec<String> = yaml["schema"]["properties"]["relationships"]["items"]
+            ["properties"]["relationship"]["enum"]
+            .as_sequence()
+            .expect("relationship enum in schema")
+            .iter()
+            .map(|v| v.as_str().expect("enum entries are strings").to_string())
+            .collect();
+        assert_eq!(enum_values, RELATIONSHIP_VOCABULARY.to_vec());
+
+        let stance_values: Vec<String> = yaml["schema"]["properties"]["relationships"]["items"]
+            ["properties"]["stance"]["enum"]
+            .as_sequence()
+            .expect("stance enum in schema")
+            .iter()
+            .map(|v| v.as_str().expect("enum entries are strings").to_string())
+            .collect();
+        assert_eq!(stance_values, vec!["supports", "contradicts", "neutral"]);
     }
 
     #[test]
@@ -5415,6 +6034,7 @@ mod tests {
                 target: "Federated Learning".to_string(),
                 relationship: "includes".to_string(),
                 description: String::new(),
+                stance: Some("Supports ".to_string()),
             }],
         };
 
@@ -5424,6 +6044,48 @@ mod tests {
         assert_eq!(extraction.entities[0].name, "Machine Learning");
         // The relationship's target was dropped, so the edge goes too.
         assert!(extraction.relationships.is_empty());
+    }
+
+    #[test]
+    fn extraction_validation_normalizes_stance() {
+        let entity = |name: &str| ExtractedEntity {
+            name: name.to_string(),
+            entity_type: "CONCEPT".to_string(),
+            description: "A long enough description to survive validation.".to_string(),
+        };
+        let relationship = |stance: Option<&str>| ExtractedRelationship {
+            source: "Alpha Concept".to_string(),
+            target: "Beta Concept".to_string(),
+            relationship: "supports".to_string(),
+            description: "evidence".to_string(),
+            stance: stance.map(str::to_string),
+        };
+        let mut extraction = ChunkExtraction {
+            entities: vec![entity("Alpha Concept"), entity("Beta Concept")],
+            relationships: vec![
+                relationship(Some(" Supports ")),
+                relationship(Some("CONTRADICTS")),
+                relationship(Some("maybe")),
+                relationship(None),
+            ],
+        };
+
+        validate_extraction(&mut extraction);
+
+        let stances: Vec<Option<String>> = extraction
+            .relationships
+            .iter()
+            .map(|relationship| relationship.stance.clone())
+            .collect();
+        assert_eq!(
+            stances,
+            vec![
+                Some("supports".to_string()),
+                Some("contradicts".to_string()),
+                None,
+                None,
+            ]
+        );
     }
 
     #[test]

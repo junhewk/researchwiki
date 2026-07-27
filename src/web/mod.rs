@@ -404,6 +404,13 @@ impl WebState {
             workspace_db_path,
             workspace_id,
         ));
+        if let Err(err) = app_state
+            .prompt_service
+            .sync_bundled_prompts(crate::app::bundled_prompt_files())
+            .await
+        {
+            tracing::warn!("sync_bundled_prompts failed: {err:#}");
+        }
         app_state.prompt_service.seed_prompt_versions().await?;
         app_state.job_service.recover_interrupted_runs().await?;
 
@@ -458,6 +465,11 @@ pub fn router(state: WebState) -> Router {
         .route("/gather/full-backfill", post(start_full_backfill))
         .route("/gather/full-backfill/stop", post(stop_full_backfill))
         .route("/gather/wiki-compile", post(start_wiki_compile))
+        .route("/gather/stance-backfill", post(start_stance_backfill_web))
+        .route(
+            "/gather/stance-backfill/stop",
+            post(stop_stance_backfill_web),
+        )
         .route("/articles", get(articles_page))
         .route("/articles/{uid}", get(article_detail_page))
         .route("/articles/{uid}/pdf", get(article_pdf))
@@ -598,6 +610,12 @@ struct WikiCompileForm {
     force_all: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct StanceBackfillForm {
+    workspace_id: i64,
+    batch_size: Option<u32>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ArticlesQuery {
     workspace_id: Option<i64>,
@@ -717,6 +735,7 @@ struct MiscSettingsForm {
     contact_email: String,
     semantic_scholar_api_key: String,
     ui_language: String,
+    graph_retrieval_enabled: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1149,6 +1168,8 @@ async fn gather_page(
     let backfill = app.knowledge_graph_service.get_backfill_status()?;
     let full = app.knowledge_graph_service.get_full_backfill_status()?;
     let compile = app.knowledge_graph_service.get_synthesis_compile_status()?;
+    let stance = app.knowledge_graph_service.get_stance_backfill_status()?;
+    let stance_remaining = app.knowledge_graph_service.count_stance_candidates().await?;
 
     let mut source_options = String::new();
     for source in GATHER_SOURCE_IDS {
@@ -1192,6 +1213,7 @@ async fn gather_page(
     let backfill_json = esc(serde_json::to_string_pretty(&backfill).unwrap_or_default());
     let compile_json = esc(serde_json::to_string_pretty(&compile).unwrap_or_default());
     let full_json = esc(serde_json::to_string_pretty(&full).unwrap_or_default());
+    let stance_json = esc(serde_json::to_string_pretty(&stance).unwrap_or_default());
     let full_label = if overview.kg_remaining_articles > 0 || overview.wiki_pending_entities > 0 {
         "Continue KG + wiki backfill"
     } else {
@@ -1267,6 +1289,19 @@ async fn gather_page(
       <label class="check"><input type="checkbox" name="force_all" value="1"> Force all</label>
       <details><summary>Wiki status</summary><pre>{compile_json}</pre></details>
     </form>
+    <div class="panel">
+      <form class="form" method="post" action="/gather/stance-backfill">
+        <div class="panel-head"><h2>Relationship stances</h2><button class="button" type="submit">Classify stances</button></div>
+        <input type="hidden" name="workspace_id" value="{workspace_id}">
+        <label><span>Batch size</span><input type="number" min="1" name="batch_size" value="20"></label>
+      </form>
+      <form class="inline" method="post" action="/gather/stance-backfill/stop">
+        <input type="hidden" name="workspace_id" value="{workspace_id}">
+        <button class="button danger" type="submit">Stop</button>
+      </form>
+      <p class="hint">Labels edges supports/contradicts/neutral from stored evidence. {stance_remaining} unclassified.</p>
+      <details><summary>Stance status</summary><pre>{stance_json}</pre></details>
+    </div>
 </section>
 <section class="panel">
   <div class="panel-head"><h2>Recent runs</h2></div>
@@ -1282,6 +1317,8 @@ async fn gather_page(
         kg.edges,
         kg_remaining = overview.kg_remaining_articles,
         wiki_pending = overview.wiki_pending_entities,
+        stance_remaining = stance_remaining,
+        stance_json = stance_json,
     );
     render_page(&ctx, "Gather", body)
 }
@@ -1413,6 +1450,40 @@ async fn start_wiki_compile(
             "/gather?workspace_id={}&notice={}",
             form.workspace_id,
             urlencoding::encode(&response.message)
+        ),
+        form.workspace_id,
+    ))
+}
+
+async fn start_stance_backfill_web(
+    State(state): State<WebState>,
+    Form(form): Form<StanceBackfillForm>,
+) -> WebResult<Response> {
+    let app = state.app_for_workspace(form.workspace_id).await?;
+    let response = app
+        .knowledge_graph_service
+        .start_stance_backfill(form.batch_size.unwrap_or(20))
+        .await?;
+    Ok(redirect_with_cookie(
+        &format!(
+            "/gather?workspace_id={}&notice={}",
+            form.workspace_id,
+            urlencoding::encode(&response.message)
+        ),
+        form.workspace_id,
+    ))
+}
+
+async fn stop_stance_backfill_web(
+    State(state): State<WebState>,
+    Form(form): Form<WorkspaceSelectForm>,
+) -> WebResult<Response> {
+    let app = state.app_for_workspace(form.workspace_id).await?;
+    app.knowledge_graph_service.request_stance_backfill_stop()?;
+    Ok(redirect_with_cookie(
+        &format!(
+            "/gather?workspace_id={}&notice=Stance%20stop%20requested",
+            form.workspace_id
         ),
         form.workspace_id,
     ))
@@ -2225,6 +2296,7 @@ async fn settings_page(
         .get_semantic_scholar_api_key()
         .await?
         .unwrap_or_default();
+    let (graph_retrieval_enabled, _) = state.inner.settings_service.get_graph_retrieval().await?;
     let body = format!(
         r#"
 <section class="page-head"><div><h1>Settings</h1><p>Runtime settings shared by desktop and web UI. Newsletter settings have been removed.</p></div></section>
@@ -2262,6 +2334,7 @@ async fn settings_page(
     <label><span>Contact email</span><input name="contact_email" value="{}"></label>
     <label><span>Semantic Scholar key</span><input type="password" name="semantic_scholar_api_key" value="{}"></label>
     <label><span>Language</span><select name="ui_language">{}</select></label>
+    <label class="check"><input type="checkbox" name="graph_retrieval_enabled" value="1" {}> Use knowledge graph in hybrid search</label>
   </form>
 </section>
 "#,
@@ -2291,6 +2364,7 @@ async fn settings_page(
         attr(&contact_email),
         attr(&semantic_key),
         language_options(settings.ui_language),
+        checked(graph_retrieval_enabled),
     );
     render_page(&ctx, "Settings", body)
 }
@@ -2391,6 +2465,11 @@ async fn save_misc_settings(
         .settings_service
         .set_ui_language(language)
         .await?;
+    state
+        .inner
+        .settings_service
+        .set_graph_retrieval_enabled(form.graph_retrieval_enabled.is_some())
+        .await?;
     state.clear_cache().await;
     Ok(settings_redirect(form.workspace_id, "Settings%20saved"))
 }
@@ -2464,6 +2543,7 @@ async fn api_ops(
         "backfill": app.knowledge_graph_service.get_backfill_status()?,
         "full_backfill": app.knowledge_graph_service.get_full_backfill_status()?,
         "wiki_compile": app.knowledge_graph_service.get_synthesis_compile_status()?,
+        "stance_backfill": app.knowledge_graph_service.get_stance_backfill_status()?,
     })))
 }
 

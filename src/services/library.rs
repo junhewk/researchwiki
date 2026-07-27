@@ -11,8 +11,16 @@ use crate::{
         SearchMode, SearchRequest, SearchResponse, SearchResultItem, SourceCitation,
     },
     services::{
-        chunker::ArticleChunker, embedding::EmbeddingService, fts::build_fts_query, graph_rag,
-        hyde::HyDEExpander, llm::LlmService, multi_query::MultiQueryExpander, rrf, text_extractor,
+        chunker::ArticleChunker,
+        embedding::EmbeddingService,
+        fts::build_fts_query,
+        graph_rag::{self, GraphRetrievalOptions, GraphSearchContext},
+        hyde::HyDEExpander,
+        llm::LlmService,
+        multi_query::MultiQueryExpander,
+        rrf,
+        settings::SettingsService,
+        text_extractor,
     },
 };
 
@@ -20,6 +28,7 @@ use crate::{
 pub struct LibraryService {
     database_path: Arc<PathBuf>,
     embedding_service: Arc<EmbeddingService>,
+    settings_service: Arc<SettingsService>,
     hyde_expander: HyDEExpander,
     multi_query_expander: MultiQueryExpander,
 }
@@ -29,12 +38,32 @@ impl LibraryService {
         database_path: PathBuf,
         embedding_service: Arc<EmbeddingService>,
         llm_service: Arc<LlmService>,
+        settings_service: Arc<SettingsService>,
     ) -> Self {
         Self {
             database_path: Arc::new(database_path),
             embedding_service,
+            settings_service,
             hyde_expander: HyDEExpander::new(llm_service.clone()),
             multi_query_expander: MultiQueryExpander::new(llm_service),
+        }
+    }
+
+    /// Graph-retrieval settings, falling back to defaults if settings.json is
+    /// unreadable.
+    async fn graph_retrieval_settings(&self) -> (bool, GraphRetrievalOptions) {
+        match self.settings_service.get_graph_retrieval().await {
+            Ok((enabled, max_hops)) => (
+                enabled,
+                GraphRetrievalOptions {
+                    max_hops,
+                    ..GraphRetrievalOptions::default()
+                },
+            ),
+            Err(error) => {
+                warn!("failed to read graph retrieval settings: {error}");
+                (true, GraphRetrievalOptions::default())
+            }
         }
     }
 
@@ -322,32 +351,57 @@ impl LibraryService {
         let started = Instant::now();
         let limit = request.limit.clamp(1, 50) as usize;
 
+        let mut graph_context = None;
+        let mut degraded_offline = false;
+
         let results = match request.mode {
             SearchMode::Keyword => self.search_keyword(&request.query, limit).await?,
-            SearchMode::Hybrid => {
-                self.search_hybrid(&request.query, limit, request.rrf_k)
-                    .await?
+            SearchMode::Hybrid | SearchMode::HybridRerank => {
+                let outcome = self
+                    .search_hybrid(&request.query, limit, request.rrf_k)
+                    .await?;
+                graph_context = outcome.graph_context;
+                degraded_offline = outcome.degraded_offline;
+                outcome.results
             }
-            SearchMode::Hyde => self.search_hyde(&request.query, limit).await?,
-            SearchMode::MultiQuery => {
-                self.search_multi_query(&request.query, limit, request.rrf_k)
-                    .await?
+            SearchMode::Graph => {
+                let (results, context) = self.search_graph(&request.query, limit, request.rrf_k).await?;
+                graph_context = context;
+                results
             }
-            SearchMode::Graph => self.search_graph(&request.query, limit).await?,
-            SearchMode::HybridRerank => {
-                // LLM-based reranking: hybrid search + re-score top results.
-                self.search_hybrid(&request.query, limit, request.rrf_k)
-                    .await?
+            mode @ (SearchMode::Hyde | SearchMode::MultiQuery | SearchMode::Semantic) => {
+                let attempt = match mode {
+                    SearchMode::Hyde => self.search_hyde(&request.query, limit).await,
+                    SearchMode::MultiQuery => {
+                        self.search_multi_query(&request.query, limit, request.rrf_k)
+                            .await
+                    }
+                    _ => self.search_semantic(&request.query, limit).await,
+                };
+                match attempt {
+                    Ok(results) => results,
+                    Err(error) => {
+                        // Embedding endpoint unavailable: fall back to the
+                        // local-only graph+keyword path instead of failing.
+                        warn!("{mode:?} search unavailable, falling back to graph: {error}");
+                        degraded_offline = true;
+                        let (results, context) =
+                            self.search_graph(&request.query, limit, request.rrf_k).await?;
+                        graph_context = context;
+                        results
+                    }
+                }
             }
-            SearchMode::Semantic => self.search_semantic(&request.query, limit).await?,
         };
 
         Ok(SearchResponse {
             query: request.query.clone(),
             total_found: results.len() as i32,
             search_time_ms: started.elapsed().as_millis() as i64,
-            mode: request.mode.clone(),
+            mode: request.mode,
             results,
+            graph_context,
+            degraded_offline,
         })
     }
 
@@ -522,27 +576,91 @@ impl LibraryService {
         query: &str,
         limit: usize,
         rrf_k: i32,
-    ) -> Result<Vec<SearchResultItem>, AppError> {
+    ) -> Result<HybridOutcome, AppError> {
         let fetch_limit = limit * 3;
+        let (graph_enabled, graph_opts) = self.graph_retrieval_settings().await;
 
-        // Run semantic and keyword search in parallel.
-        let (semantic_raw, keyword_raw) = tokio::join!(
+        // Run semantic, keyword, and graph retrieval in parallel.
+        let (semantic_raw, keyword_raw, graph_outcome) = tokio::join!(
             self.search_semantic_raw(query, fetch_limit),
             self.search_keyword_raw(query, fetch_limit),
+            async {
+                if graph_enabled {
+                    Some(
+                        graph_rag::retrieve(
+                            self.database_path.clone(),
+                            query.to_string(),
+                            graph_opts,
+                            fetch_limit,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
         );
-        let semantic_raw = semantic_raw?;
-        let keyword_raw = keyword_raw?;
 
-        // Fuse with RRF.
-        let fused = rrf::reciprocal_rank_fusion(&[semantic_raw, keyword_raw], rrf_k, limit);
-        if fused.is_empty() {
-            return Ok(Vec::new());
+        let mut lists: Vec<Vec<(i64, f64)>> = Vec::new();
+        let mut first_error: Option<AppError> = None;
+        let mut degraded_offline = false;
+
+        // Semantic needs the embedding endpoint; skip it when unreachable so
+        // hybrid search keeps working offline.
+        match semantic_raw {
+            Ok(semantic) => lists.push(semantic),
+            Err(error) => {
+                warn!("semantic search unavailable, continuing without it: {error}");
+                degraded_offline = true;
+                first_error = Some(error);
+            }
+        }
+        match keyword_raw {
+            Ok(keyword) => lists.push(keyword),
+            Err(error) => {
+                warn!("keyword search failed, continuing without it: {error}");
+                first_error.get_or_insert(error);
+            }
+        }
+        let mut graph_context = None;
+        match graph_outcome {
+            Some(Ok(graph)) => {
+                if !graph.chunk_scores.is_empty() {
+                    lists.push(graph.chunk_scores);
+                }
+                graph_context = Some(graph.context);
+            }
+            Some(Err(error)) => {
+                warn!("graph retrieval failed, continuing without it: {error}");
+                first_error.get_or_insert(error);
+            }
+            None => {}
         }
 
-        // Fetch full results for the fused chunk IDs.
+        if lists.is_empty() {
+            // Every producer failed; surface the first error rather than
+            // silently returning nothing.
+            return Err(first_error
+                .unwrap_or_else(|| AppError::Internal("hybrid search produced no results".into())));
+        }
+
+        let fused = rrf::reciprocal_rank_fusion(&lists, rrf_k, limit);
+        if fused.is_empty() {
+            return Ok(HybridOutcome {
+                results: Vec::new(),
+                graph_context,
+                degraded_offline,
+            });
+        }
+
         let chunk_ids: Vec<i64> = fused.iter().map(|(id, _)| *id).collect();
         let scores: Vec<f64> = fused.iter().map(|(_, s)| *s).collect();
-        self.fetch_results_by_ids(&chunk_ids, &scores).await
+        let results = self.fetch_results_by_ids(&chunk_ids, &scores).await?;
+        Ok(HybridOutcome {
+            results,
+            graph_context,
+            degraded_offline,
+        })
     }
 
     async fn search_semantic_raw(
@@ -753,52 +871,175 @@ impl LibraryService {
         self.fetch_results_by_ids(&chunk_ids, &scores).await
     }
 
+    /// Fully local search: multi-hop KG retrieval fused with keyword FTS.
+    /// Never touches the embedding or LLM endpoints.
     async fn search_graph(
         &self,
         query: &str,
         limit: usize,
-    ) -> Result<Vec<SearchResultItem>, AppError> {
-        let context = graph_rag::get_entity_context(self.database_path.clone(), query, 5).await?;
+        rrf_k: i32,
+    ) -> Result<(Vec<SearchResultItem>, Option<GraphSearchContext>), AppError> {
+        let fetch_limit = limit * 3;
+        let (_, graph_opts) = self.graph_retrieval_settings().await;
+        let graph = graph_rag::retrieve(
+            self.database_path.clone(),
+            query.to_string(),
+            graph_opts,
+            fetch_limit,
+        )
+        .await?;
 
-        let results = self
-            .search_semantic(&context.expanded_query, limit * 2)
-            .await?;
-        if context.article_uids.is_empty() {
-            let mut results = results;
-            results.truncate(limit);
-            return Ok(results);
-        }
-
-        let related: std::collections::HashSet<String> = context.article_uids.into_iter().collect();
-
-        // Partition: boosted (from KG-related articles) and regular.
-        let mut boosted = Vec::new();
-        let mut regular = Vec::new();
-        for result in results {
-            if related.contains(&result.article_uid) {
-                boosted.push(SearchResultItem {
-                    similarity: result.similarity * 1.2,
-                    ..result
-                });
-            } else {
-                regular.push(result);
+        // Expand the keyword query with the linked entity names so FTS also
+        // surfaces chunks phrased in the graph's vocabulary.
+        let expanded_query = if graph.expanded_terms.is_empty() {
+            query.to_string()
+        } else {
+            format!("{query} {}", graph.expanded_terms.join(" "))
+        };
+        let keyword_raw = match self.search_keyword_raw(&expanded_query, fetch_limit).await {
+            Ok(keyword) => keyword,
+            Err(error) => {
+                warn!("keyword search failed during graph search: {error}");
+                Vec::new()
             }
+        };
+
+        let mut lists = Vec::new();
+        if !graph.chunk_scores.is_empty() {
+            lists.push(graph.chunk_scores);
         }
+        if !keyword_raw.is_empty() {
+            lists.push(keyword_raw);
+        }
+        let fused = rrf::reciprocal_rank_fusion(&lists, rrf_k, limit);
 
-        boosted.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        regular.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let chunk_ids: Vec<i64> = fused.iter().map(|(id, _)| *id).collect();
+        let scores: Vec<f64> = fused.iter().map(|(_, s)| *s).collect();
+        let results = self.fetch_results_by_ids(&chunk_ids, &scores).await?;
+        Ok((results, Some(graph.context)))
+    }
+}
 
-        let mut final_results = boosted;
-        final_results.extend(regular);
-        final_results.truncate(limit);
-        Ok(final_results)
+struct HybridOutcome {
+    results: Vec<SearchResultItem>,
+    graph_context: Option<GraphSearchContext>,
+    degraded_offline: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{EmbeddingConfig, LlmConfig},
+        services::{prompts::PromptService, traces::TraceService},
+    };
+
+    /// LibraryService over a real workspace DB file, with an unconfigured
+    /// embedding endpoint (no base_url), so semantic search always errors.
+    async fn offline_service(dir: &tempfile::TempDir) -> LibraryService {
+        crate::register_sqlite_vec();
+        let db_path = dir.path().join("test.db");
+        crate::db::initialize_workspace_db(db_path.clone(), 8)
+            .await
+            .expect("init workspace db");
+
+        let conn = crate::db::open_connection(&db_path).expect("open");
+        conn.execute_batch(
+            "
+            INSERT INTO haie_rev (uid, title, first_author, full_text)
+            VALUES ('a1', 'Clinical AI ethics', 'Kim', 'Full text about clinical AI.');
+            INSERT INTO article_chunks (id, article_uid, chunk_index, chunk_type, content)
+            VALUES (1, 'a1', 0, 'body', 'Clinical AI raises informed consent questions.');
+            INSERT INTO kg_entities (id, canonical_name, entity_type, mention_count)
+            VALUES (1, 'Clinical AI', 'TECHNOLOGY', 5);
+            INSERT INTO kg_article_entities (article_uid, entity_id, chunk_index)
+            VALUES ('a1', 1, 0);
+            ",
+        )
+        .expect("seed");
+        drop(conn);
+
+        let http_client = reqwest::Client::new();
+        let embedding_service = Arc::new(EmbeddingService::new(
+            http_client,
+            EmbeddingConfig {
+                provider: None,
+                base_url: String::new(),
+                model: String::new(),
+                api_key: String::new(),
+            },
+            8,
+        ));
+        let prompt_service = Arc::new(PromptService::new(
+            dir.path().join("prompts"),
+            db_path.clone(),
+        ));
+        let trace_service = Arc::new(TraceService::new(db_path.clone()));
+        let llm_service = Arc::new(LlmService::new(
+            prompt_service,
+            trace_service,
+            LlmConfig::default(),
+        ));
+        let settings_service = Arc::new(SettingsService::new(dir.path().join("settings.json")));
+        LibraryService::new(db_path, embedding_service, llm_service, settings_service)
+    }
+
+    fn request(query: &str, mode: SearchMode) -> SearchRequest {
+        SearchRequest {
+            query: query.to_string(),
+            limit: 10,
+            mode,
+            min_score: None,
+            date_from: None,
+            date_to: None,
+            categories: None,
+            rrf_k: 60,
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_degrades_offline_instead_of_failing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = offline_service(&dir).await;
+
+        let response = service
+            .search(&request("clinical AI", SearchMode::Hybrid))
+            .await
+            .expect("hybrid search must not fail offline");
+        assert!(response.degraded_offline);
+        assert!(!response.results.is_empty(), "keyword+graph should match");
+        assert_eq!(response.results[0].article_uid, "a1");
+    }
+
+    #[tokio::test]
+    async fn graph_search_is_fully_offline_and_reports_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = offline_service(&dir).await;
+
+        let response = service
+            .search(&request("clinical AI", SearchMode::Graph))
+            .await
+            .expect("graph search must not touch the network");
+        assert!(!response.results.is_empty());
+        let context = response.graph_context.expect("graph context");
+        assert!(
+            context
+                .entities
+                .iter()
+                .any(|entity| entity.name == "Clinical AI")
+        );
+    }
+
+    #[tokio::test]
+    async fn semantic_search_falls_back_to_graph_offline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = offline_service(&dir).await;
+
+        let response = service
+            .search(&request("clinical AI", SearchMode::Semantic))
+            .await
+            .expect("semantic falls back instead of failing");
+        assert!(response.degraded_offline);
+        assert!(!response.results.is_empty());
     }
 }

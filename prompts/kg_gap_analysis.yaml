@@ -16,14 +16,21 @@ user: |
   ## Entity Type Distribution
   {type_distribution}
 
-  ## Relationship Statistics
+  ## Relationship Statistics (by stance)
   {relationship_stats}
+
+  ## Contested Relationships (opposing stances)
+  {contested_relationships}
 
   ## Isolated Entities (no relationships)
   {isolated_entities}
 
   Produce a JSON array of issues found. Each issue should have:
   - "entity_name": the entity involved (or "GRAPH" for global issues)
-  - "issue_type": one of "missing_link", "inconsistency", "gap", "duplicate"
+  - "issue_type": one of "missing_link", "inconsistency", "gap", "duplicate", "contradiction"
   - "suggestion": specific actionable suggestion
   - "confidence": 0.0-1.0
+
+  Contested relationships deserve a "contradiction" issue naming both sides of
+  the disagreement — these mark where the literature genuinely disagrees and
+  are the most valuable gaps to surface.

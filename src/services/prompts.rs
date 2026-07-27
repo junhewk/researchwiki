@@ -31,6 +31,168 @@ impl PromptService {
         Ok(self.read_prompt_files().await?.len())
     }
 
+    /// Propagates bundled prompt templates into the user's prompts dir.
+    /// First-launch seeding only runs when the dir is empty, so without this
+    /// an existing install never receives prompt updates shipped with the app.
+    ///
+    /// Ownership is tracked in a sidecar manifest recording the content the
+    /// app last wrote per file: an on-disk file matching its manifest entry is
+    /// app-owned and safe to overwrite; anything else was edited by the user
+    /// and is left alone. Installs that predate the manifest fall back to
+    /// comparing against the auto-seeded v1 row in `prompt_versions`.
+    /// Returns the names of files written.
+    pub async fn sync_bundled_prompts(
+        &self,
+        bundled: Vec<(String, String)>,
+    ) -> Result<Vec<String>, AppError> {
+        const MANIFEST_FILE: &str = ".bundled_manifest.json";
+
+        tokio::fs::create_dir_all(&*self.prompts_dir).await?;
+        let manifest_path = self.prompts_dir.join(MANIFEST_FILE);
+        let mut manifest: BTreeMap<String, String> =
+            match tokio::fs::read_to_string(&manifest_path).await {
+                Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(error) => return Err(error.into()),
+            };
+
+        let mut written = Vec::new();
+        let mut manifest_dirty = false;
+
+        for (file_name, bundled_content) in bundled {
+            let path = self.prompts_dir.join(&file_name);
+            let on_disk = match tokio::fs::read_to_string(&path).await {
+                Ok(content) => Some(content),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+
+            let Some(on_disk) = on_disk else {
+                // New bundled prompt: write it; seed_prompt_versions (which
+                // runs after this) records version 1.
+                tokio::fs::write(&path, &bundled_content).await?;
+                manifest.insert(file_name.clone(), bundled_content);
+                manifest_dirty = true;
+                written.push(file_name);
+                continue;
+            };
+
+            if on_disk == bundled_content {
+                if manifest.get(&file_name) != Some(&bundled_content) {
+                    manifest.insert(file_name.clone(), bundled_content);
+                    manifest_dirty = true;
+                }
+                continue;
+            }
+
+            let app_owned = match manifest.get(&file_name) {
+                Some(recorded) => *recorded == on_disk,
+                None => self.is_unedited_seed(&file_name, &on_disk).await?,
+            };
+            if !app_owned {
+                warn!("prompt {file_name} is locally modified; bundled update skipped");
+                continue;
+            }
+
+            tokio::fs::write(&path, &bundled_content).await?;
+            self.record_bundled_update(&file_name, &bundled_content)
+                .await?;
+            manifest.insert(file_name.clone(), bundled_content);
+            manifest_dirty = true;
+            written.push(file_name);
+        }
+
+        if manifest_dirty {
+            let raw = serde_json::to_string_pretty(&manifest)
+                .map_err(|error| AppError::Internal(error.to_string()))?;
+            tokio::fs::write(&manifest_path, raw).await?;
+        }
+        Ok(written)
+    }
+
+    /// Manifest bootstrap for installs that predate it: the on-disk file is
+    /// app-owned iff it exactly matches the auto-seeded v1 row and the user
+    /// never saved a later version through the UI. When no version history
+    /// exists at all (installs where seeding never ran), the on-disk content
+    /// is recorded as v1 first — preserved and recoverable through the prompt
+    /// UI — and then treated as app-owned. UI-edited prompts (version > 1 or
+    /// content mismatch) are never touched.
+    async fn is_unedited_seed(&self, file_name: &str, on_disk: &str) -> Result<bool, AppError> {
+        let Some(name) = file_name.strip_suffix(".yaml") else {
+            return Ok(false);
+        };
+        let parsed: PromptFileConfig = serde_yaml::from_str(on_disk).unwrap_or_default();
+        let database_path = self.database_path.clone();
+        let name = name.to_string();
+        let on_disk = on_disk.to_string();
+
+        run_blocking_db(move || {
+            let conn = crate::db::open_connection(&*database_path)?;
+            let latest: Option<(i64, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT version, content, description FROM prompt_versions
+                     WHERE prompt_name = ?1 ORDER BY version DESC LIMIT 1",
+                    [name.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            match latest {
+                Some((1, content, Some(description))) => Ok(description
+                    == "Initial Rust backend import"
+                    && content == on_disk),
+                Some(_) => Ok(false),
+                None => {
+                    // Version history was never seeded here; archive the
+                    // current content as v1 so the pre-update state stays
+                    // recoverable, then let the bundled update proceed.
+                    insert_prompt_version(
+                        &conn,
+                        &name,
+                        1,
+                        &on_disk,
+                        parsed.model.as_deref(),
+                        parsed.temperature,
+                        Some("Initial Rust backend import"),
+                        Some("system"),
+                    )?;
+                    Ok(true)
+                }
+            }
+        })
+        .await
+    }
+
+    async fn record_bundled_update(&self, file_name: &str, content: &str) -> Result<(), AppError> {
+        let Some(name) = file_name.strip_suffix(".yaml") else {
+            return Ok(());
+        };
+        let parsed: PromptFileConfig = serde_yaml::from_str(content).unwrap_or_default();
+        let database_path = self.database_path.clone();
+        let name = name.to_string();
+        let content = content.to_string();
+
+        run_blocking_db(move || {
+            let conn = crate::db::open_connection(&*database_path)?;
+            let next_version: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM prompt_versions WHERE prompt_name = ?1",
+                [name.as_str()],
+                |row| row.get(0),
+            )?;
+            insert_prompt_version(
+                &conn,
+                &name,
+                next_version,
+                &content,
+                parsed.model.as_deref(),
+                parsed.temperature,
+                Some("Bundled prompt update (app upgrade)"),
+                Some("system"),
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn seed_prompt_versions(&self) -> Result<(), AppError> {
         let files = self.read_prompt_files().await?;
         let database_path = self.database_path.clone();
@@ -590,6 +752,10 @@ const MODEL_CONFIG_REGISTRY: &[CategoryRegistry] = &[
                 label: "Relationship Evidence",
             },
             ConfigRegistry {
+                prompt_name: "stance_classification",
+                label: "Stance Classification",
+            },
+            ConfigRegistry {
                 prompt_name: "kg_gap_analysis",
                 label: "Gap Analysis",
             },
@@ -684,6 +850,28 @@ fn structured_output_schemas() -> Vec<SchemaResponse> {
             ],
         },
         SchemaResponse {
+            name: "StanceClassification".to_string(),
+            description: "Stance of a knowledge-graph relationship: the polarity of the source -> target claim.".to_string(),
+            fields: vec![
+                SchemaFieldResponse {
+                    name: "stance".to_string(),
+                    r#type: "string".to_string(),
+                    description: "supports | contradicts | neutral".to_string(),
+                    required: true,
+                    default: None,
+                    options: Some(vec![
+                        "supports".to_string(),
+                        "contradicts".to_string(),
+                        "neutral".to_string(),
+                    ]),
+                    min: None,
+                    max: None,
+                },
+                schema_number("confidence", "float", "Confidence score for the decision", true, None, Some(0.0), Some(1.0)),
+                schema_string("reasoning", "Brief explanation for the decision", true, None),
+            ],
+        },
+        SchemaResponse {
             name: "RelevancyFilter".to_string(),
             description: "Structured output for relevancy screening.\n\nUsed to quickly filter articles for healthcare AI ethics relevance.".to_string(),
             fields: vec![
@@ -750,5 +938,218 @@ fn schema_number(
         options: None,
         min,
         max,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_service(dir: &tempfile::TempDir) -> PromptService {
+        let db_path = dir.path().join("test.db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE prompt_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                prompt_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                model TEXT,
+                temperature REAL,
+                description TEXT,
+                changed_by TEXT,
+                created_at TEXT DEFAULT (datetime('now')),
+                UNIQUE(prompt_name, version)
+            );",
+        )
+        .expect("schema");
+        PromptService::new(dir.path().join("prompts"), db_path)
+    }
+
+    fn read(dir: &tempfile::TempDir, name: &str) -> String {
+        std::fs::read_to_string(dir.path().join("prompts").join(name)).expect("read prompt")
+    }
+
+    fn versions(dir: &tempfile::TempDir, name: &str) -> Vec<(i64, Option<String>)> {
+        let conn = rusqlite::Connection::open(dir.path().join("test.db")).expect("open db");
+        let mut stmt = conn
+            .prepare(
+                "SELECT version, description FROM prompt_versions
+                 WHERE prompt_name = ?1 ORDER BY version ASC",
+            )
+            .expect("prepare");
+        stmt.query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows")
+    }
+
+    #[tokio::test]
+    async fn sync_creates_missing_bundled_prompts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = test_service(&dir);
+
+        let written = service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: m1\n".into())])
+            .await
+            .expect("sync");
+        assert_eq!(written, vec!["alpha.yaml"]);
+        assert_eq!(read(&dir, "alpha.yaml"), "model: m1\n");
+        // Version 1 is recorded by seed_prompt_versions, not by sync.
+        assert!(versions(&dir, "alpha").is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_overwrites_app_owned_prompts_and_records_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = test_service(&dir);
+
+        service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: v1\n".into())])
+            .await
+            .expect("first sync");
+        let written = service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: v2\n".into())])
+            .await
+            .expect("second sync");
+        assert_eq!(written, vec!["alpha.yaml"]);
+        assert_eq!(read(&dir, "alpha.yaml"), "model: v2\n");
+        let versions = versions(&dir, "alpha");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            versions[0].1.as_deref(),
+            Some("Bundled prompt update (app upgrade)")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_skips_user_modified_prompts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = test_service(&dir);
+
+        service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: v1\n".into())])
+            .await
+            .expect("first sync");
+        std::fs::write(
+            dir.path().join("prompts").join("alpha.yaml"),
+            "model: my-edit\n",
+        )
+        .expect("user edit");
+
+        let written = service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: v2\n".into())])
+            .await
+            .expect("second sync");
+        assert!(written.is_empty());
+        assert_eq!(read(&dir, "alpha.yaml"), "model: my-edit\n");
+        assert!(versions(&dir, "alpha").is_empty());
+    }
+
+    #[tokio::test]
+    async fn sync_bootstraps_from_unedited_seed_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = test_service(&dir);
+
+        // Simulate a pre-manifest install: file on disk + auto-seeded v1 row,
+        // no manifest.
+        std::fs::create_dir_all(dir.path().join("prompts")).expect("mkdir");
+        std::fs::write(dir.path().join("prompts").join("alpha.yaml"), "model: v1\n")
+            .expect("seed file");
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("test.db")).expect("open db");
+            insert_prompt_version(
+                &conn,
+                "alpha",
+                1,
+                "model: v1\n",
+                None,
+                None,
+                Some("Initial Rust backend import"),
+                Some("system"),
+            )
+            .expect("seed row");
+        }
+
+        let written = service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: v2\n".into())])
+            .await
+            .expect("sync");
+        assert_eq!(written, vec!["alpha.yaml"]);
+        assert_eq!(read(&dir, "alpha.yaml"), "model: v2\n");
+        let versions = versions(&dir, "alpha");
+        assert_eq!(versions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_bootstrap_archives_unversioned_prompts_then_updates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = test_service(&dir);
+
+        // Install where neither the manifest nor version seeding ever ran:
+        // file on disk, zero prompt_versions rows.
+        std::fs::create_dir_all(dir.path().join("prompts")).expect("mkdir");
+        std::fs::write(dir.path().join("prompts").join("alpha.yaml"), "model: stale\n")
+            .expect("seed file");
+
+        let written = service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: v2\n".into())])
+            .await
+            .expect("sync");
+        assert_eq!(written, vec!["alpha.yaml"]);
+        assert_eq!(read(&dir, "alpha.yaml"), "model: v2\n");
+        // The pre-update content is archived as v1; the update is v2.
+        let versions = versions(&dir, "alpha");
+        assert_eq!(versions.len(), 2);
+        assert_eq!(
+            versions[0].1.as_deref(),
+            Some("Initial Rust backend import")
+        );
+        assert_eq!(
+            versions[1].1.as_deref(),
+            Some("Bundled prompt update (app upgrade)")
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_bootstrap_refuses_ui_edited_prompts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = test_service(&dir);
+
+        std::fs::create_dir_all(dir.path().join("prompts")).expect("mkdir");
+        std::fs::write(dir.path().join("prompts").join("alpha.yaml"), "model: edited\n")
+            .expect("seed file");
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("test.db")).expect("open db");
+            insert_prompt_version(
+                &conn,
+                "alpha",
+                1,
+                "model: v1\n",
+                None,
+                None,
+                Some("Initial Rust backend import"),
+                Some("system"),
+            )
+            .expect("seed row");
+            insert_prompt_version(
+                &conn,
+                "alpha",
+                2,
+                "model: edited\n",
+                None,
+                None,
+                Some("tweaked temperature"),
+                Some("system"),
+            )
+            .expect("edit row");
+        }
+
+        let written = service
+            .sync_bundled_prompts(vec![("alpha.yaml".into(), "model: v2\n".into())])
+            .await
+            .expect("sync");
+        assert!(written.is_empty());
+        assert_eq!(read(&dir, "alpha.yaml"), "model: edited\n");
     }
 }

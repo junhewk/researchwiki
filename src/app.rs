@@ -277,6 +277,16 @@ impl DesktopApp {
         let prompt_service = state.prompt_service.clone();
         let job_service = state.job_service.clone();
         let interrupted_jobs = self.handle.block_on(async move {
+            match prompt_service
+                .sync_bundled_prompts(bundled_prompt_files())
+                .await
+            {
+                Ok(updated) if !updated.is_empty() => {
+                    info!("updated bundled prompts: {}", updated.join(", "));
+                }
+                Ok(_) => {}
+                Err(err) => warn!("sync_bundled_prompts failed: {err:#}"),
+            }
             if let Err(err) = prompt_service.seed_prompt_versions().await {
                 warn!("seed_prompt_versions failed: {err:#}");
             }
@@ -1374,6 +1384,45 @@ pub fn first_launch_seed(config: &AppConfig) -> Result<()> {
 fn dir_is_empty(path: &Path) -> Result<bool> {
     let mut entries = std::fs::read_dir(path)?;
     Ok(entries.next().is_none())
+}
+
+/// The prompt templates this build ships, as (file name, content) pairs.
+/// Prefers a loose `prompts/` dir near the executable (dev parity with the
+/// repo checkout), falling back to the embedded copies.
+pub fn bundled_prompt_files() -> Vec<(String, String)> {
+    if let Some(dir) = bundled_prompts_dir()
+        && let Ok(entries) = std::fs::read_dir(&dir)
+    {
+        let mut files: Vec<(String, String)> = entries
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension().and_then(|value| value.to_str()) != Some("yaml") {
+                    return None;
+                }
+                let name = path.file_name()?.to_str()?.to_string();
+                let content = std::fs::read_to_string(&path).ok()?;
+                Some((name, content))
+            })
+            .collect();
+        if !files.is_empty() {
+            files.sort();
+            return files;
+        }
+    }
+
+    let mut files: Vec<(String, String)> = BUNDLED_PROMPTS
+        .files()
+        .filter_map(|file| {
+            let path = file.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("yaml") {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?.to_string();
+            Some((name, file.contents_utf8()?.to_string()))
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 fn bundled_prompts_dir() -> Option<std::path::PathBuf> {

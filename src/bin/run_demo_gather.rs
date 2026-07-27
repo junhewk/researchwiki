@@ -80,6 +80,10 @@ async fn run(config: AppConfig, options: RunOptions) -> Result<()> {
     db::initialize_workspace_db(workspace_db.clone(), config.embedding_dimensions).await?;
 
     let state = AppState::new(config.clone(), workspace_db.clone(), workspace_id);
+    state
+        .prompt_service
+        .sync_bundled_prompts(researchwiki::app::bundled_prompt_files())
+        .await?;
     state.prompt_service.seed_prompt_versions().await?;
     state.job_service.recover_interrupted_runs().await?;
 

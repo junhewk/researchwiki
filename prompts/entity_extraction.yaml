@@ -23,8 +23,17 @@ system: |
   2. Use canonical names: "artificial intelligence" not "AI", unless the acronym is standard
   3. For well-known acronyms (FDA, WHO, HIPAA), use the acronym as canonical
   4. Include context-specific descriptions that capture how the entity relates to this text
-  5. Extract relationships using active verbs: "develops", "evaluates", "regulates", "causes"
+  5. Express each relationship with exactly one verb from this closed vocabulary:
+     develops, uses, evaluates, causes, influences, regulates, proposes, applies, creates,
+     introduces, supports, funds, studies, addresses, requires, enables, improves, mitigates,
+     threatens, measures, contradicts, part of, relates to.
+     Choose the closest verb; use "relates to" only when nothing else fits.
   6. Ensure relationship source/target names exactly match extracted entity names
+  6b. For each relationship, judge its stance: the polarity of the source -> target claim as the
+     text presents it. "supports" when the source affirms, strengthens, or provides for the target
+     (e.g. "explainability supports informed consent"); "contradicts" when the source opposes,
+     undermines, or disputes the target (e.g. "algorithmic opacity contradicts patient autonomy");
+     "neutral" for descriptive relations with no polarity (e.g. "the model uses MIMIC-III").
   7. Do not extract publication metadata as entities: publication years, authorship boilerplate,
      article identifiers (PMCID, PMID, DOI), copyright statements, licenses, journal volume/issue
      markers, literal publication dates, publisher or journal names when they only identify where
@@ -52,8 +61,9 @@ user: |
   3. Identify relationships between entities:
      - source: Entity name (must match an extracted entity)
      - target: Entity name (must match an extracted entity)
-     - relationship: Active verb (develops, evaluates, addresses, regulates, causes, etc.)
+     - relationship: One verb from the closed vocabulary in guideline 5 ("relates to" as last resort)
      - description: How this relationship manifests in the text
+     - stance: "supports", "contradicts", or "neutral" per guideline 6b
   4. Exclude publication metadata entities even if they appear in the text: years, PMCID/PMID/DOI,
      copyright/license/open-access boilerplate, journal issue metadata, literal publication dates,
      publisher or journal venue names, and generic article/source terms.
@@ -90,13 +100,18 @@ schema:
             type: string
           relationship:
             type: string
+            enum: ["develops", "uses", "evaluates", "causes", "influences", "regulates", "proposes", "applies", "creates", "introduces", "supports", "funds", "studies", "addresses", "requires", "enables", "improves", "mitigates", "threatens", "measures", "contradicts", "part of", "relates to"]
           description:
             type: string
+          stance:
+            type: string
+            enum: ["supports", "contradicts", "neutral"]
         required:
           - source
           - target
           - relationship
           - description
+          - stance
   required:
     - entities
     - relationships

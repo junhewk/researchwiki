@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
     Semantic,
@@ -107,6 +107,13 @@ pub struct SearchResponse {
     pub total_found: i32,
     pub search_time_ms: i64,
     pub mode: SearchMode,
+    /// Graph entities and relationships that grounded the results, when graph
+    /// retrieval participated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph_context: Option<crate::services::graph_rag::GraphSearchContext>,
+    /// True when a network-dependent stage (embedding/LLM) was skipped and the
+    /// results came from local-only retrieval.
+    pub degraded_offline: bool,
 }
 
 #[derive(Debug, Deserialize)]

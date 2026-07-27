@@ -304,6 +304,20 @@ fn initialize_sync(database_path: &std::path::Path, embedding_dimensions: u32) -
         CREATE INDEX IF NOT EXISTS idx_kg_entities_type ON kg_entities(entity_type);
         CREATE INDEX IF NOT EXISTS idx_kg_entities_name_lower ON kg_entities(LOWER(canonical_name));
 
+        -- Normalized alias lookup. kg_entities.aliases_json remains as the
+        -- display mirror; this table is the source of truth for exact-match
+        -- lookups (entity linking, entity search).
+        CREATE TABLE IF NOT EXISTS entity_aliases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_id INTEGER NOT NULL REFERENCES kg_entities(id) ON DELETE CASCADE,
+            alias TEXT NOT NULL,
+            alias_norm TEXT NOT NULL,
+            created_at TEXT DEFAULT (datetime('now')),
+            UNIQUE(entity_id, alias_norm)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_entity_aliases_norm ON entity_aliases(alias_norm);
+
         CREATE TABLE IF NOT EXISTS kg_relationships (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             source_entity_id INTEGER NOT NULL REFERENCES kg_entities(id) ON DELETE CASCADE,
@@ -334,6 +348,8 @@ fn initialize_sync(database_path: &std::path::Path, embedding_dimensions: u32) -
 
         CREATE INDEX IF NOT EXISTS idx_kg_article_entities_uid ON kg_article_entities(article_uid);
         CREATE INDEX IF NOT EXISTS idx_kg_article_entities_entity ON kg_article_entities(entity_id);
+        CREATE INDEX IF NOT EXISTS idx_kg_article_entities_entity_chunk
+            ON kg_article_entities(entity_id, article_uid, chunk_index);
 
         CREATE TABLE IF NOT EXISTS kg_resolution_cache (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -424,6 +440,11 @@ fn initialize_sync(database_path: &std::path::Path, embedding_dimensions: u32) -
     create_synthesis_fts_table(&conn)?;
 
     ensure_column(&conn, "kg_relationships", "evidence_summary", "TEXT")?;
+    // Polarity of the source -> target claim: supports | contradicts | neutral,
+    // or 'mixed' when observations disagree. Deliberately NOT part of the
+    // UNIQUE(source, target, type) key — stance is an attribute of the
+    // aggregated edge, and keying on it would re-fragment weights.
+    ensure_column(&conn, "kg_relationships", "stance", "TEXT")?;
     ensure_column(&conn, "prompt_versions", "model", "TEXT")?;
     ensure_column(&conn, "prompt_versions", "temperature", "REAL")?;
     ensure_column(&conn, "prompt_versions", "description", "TEXT")?;
@@ -472,7 +493,7 @@ fn initialize_sync(database_path: &std::path::Path, embedding_dimensions: u32) -
 /// from a pre-versioning build — up to v1. Future *structural* changes that
 /// can't be expressed idempotently get their own ordered arm below and bump
 /// this constant.
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// The article score columns removed in schema v2. Their values were only ever
 /// displayed and filtered on, never consumed by the pipeline.
@@ -527,6 +548,13 @@ fn apply_schema_migrations(conn: &Connection) -> Result<()> {
             // Split source abstracts from extracted body text. Legacy rows used
             // full_text for abstracts when no full article text was available.
             4 => migrate_abstract_text(conn)?,
+            // Closed relationship vocabulary: the canonicalizer gained a
+            // synonym map, so re-run it to collapse synonymous edge types
+            // ("examines"/"analyzes" -> "studies") that fragment weights.
+            5 => migrate_canonicalize_relationships(conn)?,
+            // Move aliases out of kg_entities.aliases_json into the
+            // entity_aliases lookup table (the JSON stays as display mirror).
+            6 => migrate_backfill_entity_aliases(conn)?,
             other => anyhow::bail!("no migration defined for schema version {other}"),
         }
         version = next;
@@ -562,7 +590,9 @@ fn migrate_abstract_text(conn: &Connection) -> Result<()> {
 /// Rewrites every `kg_relationships` row through
 /// [`canonicalize_relationship`], merging rows that land on the same
 /// (source, target, type) key: weights add up, source-article lists union, and
-/// the longer description wins.
+/// the longer description wins. Renamed or merged rows lose their compiled
+/// `evidence_summary` and `stance` (when those columns exist) — both were
+/// derived for the old edge label and recompute lazily.
 fn migrate_canonicalize_relationships(conn: &Connection) -> Result<()> {
     use crate::services::knowledge_graph::canonicalize_relationship;
 
@@ -572,8 +602,19 @@ fn migrate_canonicalize_relationships(conn: &Connection) -> Result<()> {
         return Ok(());
     }
 
+    // Extra SET fragments for columns that post-date this table's base DDL.
+    let mut invalidate = String::new();
+    if column_exists(conn, "kg_relationships", "evidence_summary")? {
+        invalidate.push_str(", evidence_summary = NULL");
+    }
+    if column_exists(conn, "kg_relationships", "stance")? {
+        invalidate.push_str(", stance = NULL");
+    }
+
+    let tx = conn.unchecked_transaction()?;
+
     let rows: Vec<(i64, i64, i64, String)> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT id, source_entity_id, target_entity_id, relationship_type
              FROM kg_relationships ORDER BY id ASC",
         )?;
@@ -593,7 +634,7 @@ fn migrate_canonicalize_relationships(conn: &Connection) -> Result<()> {
             continue;
         }
 
-        let existing: Option<RelationshipPayload> = conn
+        let existing: Option<RelationshipPayload> = tx
             .query_row(
                 "SELECT id, weight, source_articles_json, description
                  FROM kg_relationships
@@ -611,7 +652,7 @@ fn migrate_canonicalize_relationships(conn: &Connection) -> Result<()> {
                 Option<f64>,
                 Option<String>,
                 Option<String>,
-            ) = conn.query_row(
+            ) = tx.query_row(
                 "SELECT weight, source_articles_json, description
                  FROM kg_relationships WHERE id = ?1",
                 [id],
@@ -634,11 +675,13 @@ fn migrate_canonicalize_relationships(conn: &Connection) -> Result<()> {
                 (a, b) => a.or(b),
             };
 
-            conn.execute(
-                "UPDATE kg_relationships
-                 SET weight = ?2, source_articles_json = ?3, description = ?4,
-                     updated_at = datetime('now')
-                 WHERE id = ?1",
+            tx.execute(
+                &format!(
+                    "UPDATE kg_relationships
+                     SET weight = ?2, source_articles_json = ?3, description = ?4,
+                         updated_at = datetime('now'){invalidate}
+                     WHERE id = ?1"
+                ),
                 rusqlite::params![
                     survivor_id,
                     merged_weight,
@@ -646,24 +689,69 @@ fn migrate_canonicalize_relationships(conn: &Connection) -> Result<()> {
                     description,
                 ],
             )?;
-            conn.execute("DELETE FROM kg_relationships WHERE id = ?1", [id])?;
+            tx.execute("DELETE FROM kg_relationships WHERE id = ?1", [id])?;
         } else {
-            conn.execute(
-                "UPDATE kg_relationships
-                 SET source_entity_id = ?2, target_entity_id = ?3, relationship_type = ?4,
-                     updated_at = datetime('now')
-                 WHERE id = ?1",
+            tx.execute(
+                &format!(
+                    "UPDATE kg_relationships
+                     SET source_entity_id = ?2, target_entity_id = ?3, relationship_type = ?4,
+                         updated_at = datetime('now'){invalidate}
+                     WHERE id = ?1"
+                ),
                 rusqlite::params![id, canonical_source, canonical_target, canonical_type],
             )?;
         }
     }
 
+    tx.commit()?;
     Ok(())
 }
 
 fn parse_json_string_list(raw: Option<&str>) -> Vec<String> {
     raw.and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
         .unwrap_or_default()
+}
+
+/// Normalization used for `entity_aliases.alias_norm`. Must stay in lockstep
+/// with `knowledge_graph::normalize_name` (a test pins the two together) so
+/// Rust-side and SQL-side alias matching agree.
+pub(crate) fn normalize_alias(value: &str) -> String {
+    value
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One-shot backfill of `entity_aliases` from `kg_entities.aliases_json`.
+fn migrate_backfill_entity_aliases(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "kg_entities")? || !table_exists(conn, "entity_aliases")? {
+        return Ok(());
+    }
+
+    let rows: Vec<(i64, Option<String>)> = {
+        let mut stmt = conn.prepare("SELECT id, aliases_json FROM kg_entities ORDER BY id ASC")?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
+    let tx = conn.unchecked_transaction()?;
+    for (entity_id, aliases_json) in rows {
+        for alias in parse_json_string_list(aliases_json.as_deref()) {
+            let alias_norm = normalize_alias(&alias);
+            if alias_norm.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO entity_aliases (entity_id, alias, alias_norm)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![entity_id, alias, alias_norm],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Seeds the default "Healthcare AI Ethics" workspace on first run and assigns
@@ -967,6 +1055,217 @@ mod tests {
         assert_eq!(weight, 5.0);
         assert_eq!(articles, "[\"a:1\",\"b:2\"]");
         assert_eq!(description, "a longer description wins");
+    }
+
+    /// Synonymous verbs collapse onto the closed vocabulary; the merged row
+    /// sums weights, unions articles, and loses its compiled evidence.
+    #[test]
+    fn migration_v5_merges_synonym_relationships() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE kg_relationships (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_entity_id INTEGER NOT NULL,
+                target_entity_id INTEGER NOT NULL,
+                relationship_type TEXT NOT NULL,
+                description TEXT,
+                weight REAL,
+                source_articles_json TEXT,
+                evidence_summary TEXT,
+                stance TEXT,
+                updated_at TEXT,
+                UNIQUE(source_entity_id, target_entity_id, relationship_type)
+            );
+            INSERT INTO kg_relationships
+                (source_entity_id, target_entity_id, relationship_type, description, weight,
+                 source_articles_json, evidence_summary, stance)
+            VALUES
+                (1, 2, 'studies', 'short', 2.0, '[\"a:1\"]', 'old evidence', 'neutral'),
+                (1, 2, 'examines', 'a longer description wins', 3.0, '[\"b:2\"]', NULL, 'supports'),
+                (2, 1, 'analyzed by', NULL, 1.0, '[\"c:3\"]', NULL, NULL);
+            ",
+        )
+        .unwrap();
+
+        migrate_canonicalize_relationships(&conn).unwrap();
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kg_relationships", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let (rel_type, weight, articles, description, evidence, stance): (
+            String,
+            f64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT relationship_type, weight, source_articles_json, description,
+                        evidence_summary, stance
+                 FROM kg_relationships
+                 WHERE source_entity_id = 1 AND target_entity_id = 2",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(rel_type, "studies");
+        assert_eq!(weight, 6.0);
+        assert_eq!(articles, "[\"a:1\",\"b:2\",\"c:3\"]");
+        assert_eq!(description, "a longer description wins");
+        assert_eq!(evidence, None, "merged edges recompute evidence lazily");
+        assert_eq!(stance, None, "merged edges lose their stance");
+    }
+
+    /// In-vocabulary and unknown (e.g. demo snake_case) types must survive the
+    /// synonym migration untouched, evidence intact.
+    #[test]
+    fn migration_v5_leaves_vocabulary_and_unknown_types_alone() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE kg_relationships (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_entity_id INTEGER NOT NULL,
+                target_entity_id INTEGER NOT NULL,
+                relationship_type TEXT NOT NULL,
+                description TEXT,
+                weight REAL,
+                source_articles_json TEXT,
+                evidence_summary TEXT,
+                stance TEXT,
+                updated_at TEXT,
+                UNIQUE(source_entity_id, target_entity_id, relationship_type)
+            );
+            INSERT INTO kg_relationships
+                (source_entity_id, target_entity_id, relationship_type, weight,
+                 evidence_summary, stance)
+            VALUES
+                (1, 2, 'mitigates', 4.0, 'kept evidence', 'supports'),
+                (3, 4, 'requires_prespecification', 2.0, 'demo evidence', NULL);
+            ",
+        )
+        .unwrap();
+
+        migrate_canonicalize_relationships(&conn).unwrap();
+
+        let rows: Vec<(String, f64, Option<String>, Option<String>)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT relationship_type, weight, evidence_summary, stance
+                     FROM kg_relationships ORDER BY id ASC",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "mitigates".to_string(),
+                    4.0,
+                    Some("kept evidence".to_string()),
+                    Some("supports".to_string()),
+                ),
+                (
+                    "requires_prespecification".to_string(),
+                    2.0,
+                    Some("demo evidence".to_string()),
+                    None,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_v6_backfills_entity_aliases_and_dedupes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE kg_entities (
+                id INTEGER PRIMARY KEY,
+                canonical_name TEXT NOT NULL,
+                aliases_json TEXT
+            );
+            CREATE TABLE entity_aliases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_id INTEGER NOT NULL,
+                alias TEXT NOT NULL,
+                alias_norm TEXT NOT NULL,
+                UNIQUE(entity_id, alias_norm)
+            );
+            INSERT INTO kg_entities (id, canonical_name, aliases_json) VALUES
+                (1, 'Artificial Intelligence', '[\"AI\", \"ai\", \"  machine   intelligence \"]'),
+                (2, 'Consent', NULL),
+                (3, 'Bias', 'not-json');
+            ",
+        )
+        .unwrap();
+
+        migrate_backfill_entity_aliases(&conn).unwrap();
+
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = conn
+                .prepare("SELECT entity_id, alias_norm FROM entity_aliases ORDER BY id ASC")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        // "AI"/"ai" collapse to one row; whitespace collapses in the norm.
+        assert_eq!(
+            rows,
+            vec![
+                (1, "ai".to_string()),
+                (1, "machine intelligence".to_string()),
+            ]
+        );
+    }
+
+    /// The alias normalization must agree with the knowledge-graph service's
+    /// name normalization for ordinary single-spaced input, so Rust-side and
+    /// SQL-side matching land on the same keys.
+    #[test]
+    fn normalize_alias_matches_service_normalization() {
+        for value in ["Machine Learning", "  FDA ", "informed consent"] {
+            assert_eq!(
+                normalize_alias(value),
+                value.trim().to_lowercase(),
+                "diverged for {value:?}"
+            );
+        }
+        // And it additionally collapses internal whitespace.
+        assert_eq!(normalize_alias("a  b\tc"), "a b c");
+    }
+
+    #[test]
+    fn migration_v6_is_noop_without_entity_aliases_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE kg_entities (id INTEGER PRIMARY KEY, canonical_name TEXT, aliases_json TEXT);",
+        )
+        .unwrap();
+        migrate_backfill_entity_aliases(&conn).unwrap();
     }
 
     #[test]

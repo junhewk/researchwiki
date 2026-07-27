@@ -79,6 +79,7 @@ impl AppState {
             workspace_db_path.clone(),
             embedding_service.clone(),
             llm_service.clone(),
+            settings_service.clone(),
         ));
         let job_service = std::sync::Arc::new(JobService::new(
             workspace_db_path.clone(),

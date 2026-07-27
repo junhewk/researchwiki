@@ -1,0 +1,51 @@
+model: qwen3.6-27b-q8
+temperature: 0.1
+structured_output: StanceClassification
+
+system: |
+  You classify the stance of a relationship in a research knowledge graph.
+  Stance is the polarity of the source -> target claim as the evidence presents it:
+  - supports: the source affirms, strengthens, enables, or provides for the target
+    (e.g. "explainability supports informed consent")
+  - contradicts: the source opposes, undermines, disputes, or harms the target
+    (e.g. "algorithmic opacity contradicts patient autonomy")
+  - neutral: the relationship is descriptive with no polarity
+    (e.g. "the model uses MIMIC-III")
+
+  Judge only from the provided description and evidence — do not speculate beyond
+  them. If uncertain, choose neutral with a low confidence score.
+
+user: |
+  ## Workspace Context
+  {collection_context}
+
+  ## Relationship
+  {source_entity} ({source_type}) --[{relationship_type}]--> {target_entity} ({target_type})
+
+  Description: {relationship_description}
+
+  Evidence summary: {evidence_summary}
+
+  ## Instructions
+  Classify the stance of this relationship. Return structured JSON and always
+  include all three keys: "stance", "confidence", and "reasoning".
+
+schema:
+  type: object
+  properties:
+    stance:
+      type: string
+      enum: ["supports", "contradicts", "neutral"]
+      description: "Polarity of the source -> target claim"
+    confidence:
+      type: number
+      minimum: 0
+      maximum: 1
+      description: "Confidence score between 0 and 1"
+    reasoning:
+      type: string
+      description: "Brief explanation for the decision"
+  required:
+    - stance
+    - confidence
+    - reasoning

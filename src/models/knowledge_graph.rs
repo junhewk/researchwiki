@@ -250,6 +250,10 @@ pub struct ExtractedRelationship {
     pub target: String,
     pub relationship: String,
     pub description: String,
+    /// supports | contradicts | neutral. Default tolerates providers that
+    /// drop the schema (DeepSeek) and pre-stance cached traces.
+    #[serde(default)]
+    pub stance: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -388,6 +392,35 @@ pub struct SynthesisGenerationOutput {
 #[derive(Debug, Deserialize)]
 pub struct RelationshipEvidenceOutput {
     pub evidence_summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StanceClassificationOutput {
+    pub stance: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub reasoning: String,
+}
+
+/// In-flight progress of the relationship stance backfill. Mirrors the shape
+/// of the other in-memory KG op statuses.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct KGStanceBackfillStatus {
+    pub running: bool,
+    pub stop_requested: bool,
+    pub processed: i64,
+    pub classified: i64,
+    pub failed: i64,
+    pub total: i64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KGStanceBackfillStartResponse {
+    pub status: String,
+    pub message: String,
+    pub total_relationships: i64,
 }
 
 fn default_synthesis_batch() -> u32 {
