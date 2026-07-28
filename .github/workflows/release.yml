@@ -24,32 +24,97 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # --- macOS: bundle into a .app, ad-hoc sign, package a signed DMG ---
-      # Ad-hoc signing (no Apple Developer ID / notarization) keeps macOS from
-      # treating the nested binary as "damaged"; users still bypass Gatekeeper
-      # once via control-click → Open (see README).
+      # --- macOS: bundle into a .app, sign, notarize, package a DMG ---
+      # With the APPLE_* secrets present the .app and DMG are Developer ID signed
+      # with the hardened runtime, notarized by Apple, and stapled — so a
+      # downloaded DMG opens by double-click with no Gatekeeper prompt and no
+      # "damaged and can't be opened" quarantine error. Without the secrets
+      # (forks, or a run before they're configured) the build falls back to
+      # ad-hoc signing and warns; that artifact is not distributable.
       - name: Install cargo-bundle (macOS)
         if: runner.os == 'macOS'
         # --locked uses cargo-bundle's pinned deps so the install doesn't pull a
         # transitive crate that demands a newer rustc than the runner's stable.
         run: cargo install cargo-bundle --locked
-      - name: Bundle, sign, and package DMG (macOS)
+
+      - name: Import Apple Developer ID certificate (macOS)
+        id: keychain
         if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_CERTIFICATE_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 }}
+          APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          APPLE_CODESIGN_IDENTITY: ${{ secrets.APPLE_CODESIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
         run: |
-          cargo bundle --release --bin researchwiki
-          APP="target/release/bundle/osx/ResearchWiki.app"
-          DMG_ROOT="target/release/dmg-root"
-          codesign --force --deep --sign - "$APP"
-          codesign --verify --deep --strict --verbose=2 "$APP"
-          rm -rf "$DMG_ROOT"
-          mkdir -p "$DMG_ROOT"
-          ditto "$APP" "$DMG_ROOT/ResearchWiki.app"
-          ln -s /Applications "$DMG_ROOT/Applications"
-          hdiutil create -volname "ResearchWiki" \
-            -srcfolder "$DMG_ROOT" -ov -format UDZO \
-            "ResearchWiki-macos.dmg"
-          codesign --force --sign - "ResearchWiki-macos.dmg"
-          codesign --verify --verbose=2 "ResearchWiki-macos.dmg"
+          missing=()
+          for name in APPLE_DEVELOPER_ID_CERTIFICATE_BASE64 \
+                      APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD \
+                      APPLE_CODESIGN_IDENTITY APPLE_ID APPLE_TEAM_ID \
+                      APPLE_APP_SPECIFIC_PASSWORD; do
+            [[ -z "${!name}" ]] && missing+=("${name}")
+          done
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::warning::Skipping Developer ID signing — missing secret(s): ${missing[*]}. The DMG will be ad-hoc signed and Gatekeeper will block it on download."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CERTIFICATE_PATH="${RUNNER_TEMP}/developer-id.p12"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+
+          # GNU coreutils uses --decode, BSD/macOS base64 uses -D.
+          if ! printf '%s' "${APPLE_DEVELOPER_ID_CERTIFICATE_BASE64}" | base64 --decode > "${CERTIFICATE_PATH}" 2>/dev/null; then
+            printf '%s' "${APPLE_DEVELOPER_ID_CERTIFICATE_BASE64}" | base64 -D > "${CERTIFICATE_PATH}"
+          fi
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${CERTIFICATE_PATH}" \
+            -k "${KEYCHAIN_PATH}" \
+            -P "${APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD}" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security list-keychains -d user -s "${KEYCHAIN_PATH}"
+          security default-keychain -s "${KEYCHAIN_PATH}"
+          # Without set-key-partition-list codesign blocks on a UI prompt the runner
+          # can never answer, and the job hangs until it times out.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security find-identity -v -p codesigning "${KEYCHAIN_PATH}"
+          rm -f "${CERTIFICATE_PATH}"
+
+          echo "keychain-path=${KEYCHAIN_PATH}" >> "$GITHUB_OUTPUT"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Bundle, sign, notarize, and package DMG (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          CODESIGN_IDENTITY: ${{ steps.keychain.outputs.signed == 'true' && secrets.APPLE_CODESIGN_IDENTITY || '' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [[ "${{ steps.keychain.outputs.signed }}" == "true" ]]; then
+            ./scripts/build-macos.sh --dmg --notarize
+          else
+            # No credentials: build-macos.sh ad-hoc signs. Clear the notarization
+            # env so the script doesn't try to authenticate with partial values.
+            unset APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD
+            ./scripts/build-macos.sh --dmg
+          fi
+
+      - name: Clean up signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && steps.keychain.outputs.keychain-path != ''
+        shell: bash
+        run: |
+          security list-keychains -d user -s login.keychain-db || true
+          security delete-keychain "${{ steps.keychain.outputs.keychain-path }}" || true
+
       - name: Upload macOS artifact
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4

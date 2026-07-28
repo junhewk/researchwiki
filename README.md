@@ -113,6 +113,22 @@ cargo bundle --release --bin researchwiki
 # → target/release/bundle/osx/ResearchWiki.app
 ```
 
+To reproduce exactly what the release workflow builds — including the Developer ID
+signature, notarization, and the drag‑to‑Applications DMG — use the build script:
+
+```sh
+./scripts/build-macos.sh                 # .app only, ad-hoc signed
+./scripts/build-macos.sh --dmg           # also writes ResearchWiki-macos.dmg
+
+# Signed + notarized (needs an Apple Developer ID certificate in your keychain and
+# a notarytool profile created via `xcrun notarytool store-credentials`):
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+  NOTARYTOOL_PROFILE=researchwiki \
+  ./scripts/build-macos.sh --dmg --notarize
+```
+
+Run `./scripts/build-macos.sh --help` for the full list of environment variables.
+
 The bundled app icon uses `assets/app-icon.png`; the window/taskbar icon and
 tray/menu-bar icon use `assets/researchwiki_icon.png`. The tray icon is
 downscaled in memory for the platform tray API.
@@ -122,19 +138,25 @@ downscaled in memory for the platform tray API.
 
 ### Opening the app on macOS (Gatekeeper)
 
-The macOS build is **ad‑hoc signed but not Apple‑notarized**, so the first launch shows an
-"unidentified developer" / "cannot verify" warning. To open it:
+The macOS DMG is **Developer ID signed and Apple‑notarized**: open it, drag
+`ResearchWiki.app` to `/Applications`, and launch it normally. No Gatekeeper warning, no
+`xattr` workaround.
 
-- **Control‑click** (right‑click) **ResearchWiki-macos.dmg** or **ResearchWiki.app → Open**, then **Open** again in the dialog. macOS remembers this and won't ask again.
-- Or go to **System Settings → Privacy & Security** and choose **Open Anyway** for ResearchWiki.
+<details>
+<summary>Releases up to v0.1.9 were ad‑hoc signed and need a manual bypass</summary>
 
-If macOS instead says the app is **"damaged and can't be opened"** (this happens with downloaded
-apps because of the quarantine flag), move it to `/Applications` and clear the flag:
+Those builds show an "unidentified developer" warning, or "damaged and can't be opened"
+once the download sets the quarantine flag. Either **control‑click → Open** (then **Open**
+again in the dialog), or clear the flag after moving the app to `/Applications`:
 
 ```sh
 xattr -dr com.apple.quarantine "/Applications/ResearchWiki.app"
 open "/Applications/ResearchWiki.app"
 ```
+
+Upgrading to the latest release avoids this entirely.
+
+</details>
 
 ## First run
 
